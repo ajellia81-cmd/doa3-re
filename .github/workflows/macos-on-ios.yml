@@ -26,10 +26,10 @@ jobs:
             --pattern 'Default.xbe' --dir "$RUNNER_TEMP/doa3-input"
           echo '469cb086048020d04fbc45b05fd5c470b479f06013d77d736c0ea11df5de85df  Default.xbe' \
             | (cd "$RUNNER_TEMP/doa3-input" && shasum -a 256 -c -)
-          gh api -H 'Accept: application/vnd.github.raw+json' \
-            'repos/ajellia81-cmd/doa3-ios-private/contents/assets/doa3-ios-app-icon.png?ref=bca27fe10d4301484777bd1828e560e8a1998866' \
+          gh api 'repos/ajellia81-cmd/doa3-ios-private/git/blobs/a819e563c78a4ed8c4fc63608590184f5e847f4c' \
+            | python3 -c 'import base64, json, sys; sys.stdout.buffer.write(base64.b64decode(json.load(sys.stdin)["content"]))' \
             > "$RUNNER_TEMP/doa3-input/approved-icon.png"
-          echo '6c6d78c322fa5cb1c8738a921878c43cbfe51a788f290bb23e0782733a2d1025  approved-icon.png' \
+          echo '39d363dac7e4dcf997bc446dd64db7fc5bd0a66b8f057be47634aa7ed16a59d9  approved-icon.png' \
             | (cd "$RUNNER_TEMP/doa3-input" && shasum -a 256 -c -)
           echo 'ready=true' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
