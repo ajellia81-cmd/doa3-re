@@ -462,12 +462,13 @@ struct RecompD3dPresenter {
     SDL_GPUTexture *smoothHistory = nullptr, *smoothOutput = nullptr;
     SDL_GPUTexture *smoothLow[2]{}, *smoothFlow = nullptr;
     SDL_GPUGraphicsPipeline *smoothMotionPipeline = nullptr, *smoothBlendPipeline = nullptr;
+    SDL_GPUGraphicsPipeline *smoothGammaPipeline = nullptr;
     unsigned smoothLowIndex = 0;
     bool smoothHistoryValid = false, smoothFrontend = false;
     Uint64 nextSmoothDiagnostic = 0;
     Uint64 lastGuestPresent = 0;
     unsigned smoothFrames = 0, smoothNative = 0, smoothMidpoints = 0, smoothRepeats = 0;
-    unsigned smoothMissed = 0, smoothLateFrames = 0;
+    unsigned smoothMissed = 0, smoothLateFrames = 0, smoothDirect = 0;
     double smoothMaxFrameMs = 0, smoothMaxMidpointAcquireMs = 0, smoothMaxNativeAcquireMs = 0;
 #endif
     bool guideClockPaused = false;
@@ -3700,19 +3701,21 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                     const auto path = std::string(home) + "/Documents/DOA3-smooth-motion.log";
                     if (auto *log = std::fopen(path.c_str(), "a")) {
                         const char *displayed = SDL_GetHint("DOA3_IOS_DISPLAYED_DRAWABLES");
-                        std::fprintf(log, "t=%.3f method=composition-paced frames=%u native=%u midpoint=%u repeat=%u "
+                        const char *metalMisses = SDL_GetHint("DOA3_IOS_DRAWABLE_MISSES");
+                        std::fprintf(log, "t=%.3f method=composition-direct frames=%u native=%u midpoint=%u repeat=%u direct=%u "
                             "missed=%u late=%u max_frame_ms=%.2f max_mid_acquire_ms=%.2f "
-                            "max_native_acquire_ms=%.2f water=%d size=%ux%u displayed_total=%s\n",
+                            "max_native_acquire_ms=%.2f water=%d size=%ux%u displayed_total=%s "
+                            "metal_misses=%s\n",
                             presentStart / 1e9, presenter->smoothFrames, presenter->smoothNative,
-                            presenter->smoothMidpoints, presenter->smoothRepeats, presenter->smoothMissed,
+                            presenter->smoothMidpoints, presenter->smoothRepeats, presenter->smoothDirect, presenter->smoothMissed,
                             presenter->smoothLateFrames, presenter->smoothMaxFrameMs, presenter->smoothMaxMidpointAcquireMs,
                             presenter->smoothMaxNativeAcquireMs, int(waterDepthWanted(presenter)), mainWidth(presenter), mainHeight(presenter),
-                            displayed ? displayed : "unavailable");
+                            displayed ? displayed : "unavailable", metalMisses ? metalMisses : "unavailable");
                         std::fclose(log);
                     }
                 }
                 presenter->smoothFrames = presenter->smoothNative = presenter->smoothMidpoints = 0;
-                presenter->smoothMissed = presenter->smoothLateFrames = presenter->smoothRepeats = 0;
+                presenter->smoothMissed = presenter->smoothLateFrames = presenter->smoothRepeats = presenter->smoothDirect = 0;
                 presenter->smoothMaxFrameMs = presenter->smoothMaxMidpointAcquireMs = presenter->smoothMaxNativeAcquireMs = 0;
             }
         }
@@ -3721,6 +3724,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         SDL_GPUTexture *shown = nullptr;
         for (int phase = smooth ? 0 : 1; phase <= 1; ++phase) {
         SDL_GPUTexture *frame = presenter->backbuffer_resolve;
+        bool midpointDirect = false;
         SDL_GPUTexture *swapchain_tex = nullptr;
         Uint32 swap_w = 0, swap_h = 0;
         const auto acquire = phase == 0 ? SDL_AcquireGPUSwapchainTexture :
@@ -3737,9 +3741,18 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             presenter->smoothNative += acquired && swapchain_tex && phase == 1;
             if (phase == 0) {
                 const bool available = acquired && swapchain_tex && swap_w && swap_h;
+                const bool frontend = recomp_ios_frontend_frame();
+                // At native size the shader can write straight to the drawable.
+                // Scaled and letterboxed views keep the existing blit path.
+                const bool direct = available && !frontend &&
+                    swap_w == mainWidth(presenter) && swap_h == mainHeight(presenter) &&
+                    SDL_GetGPUSwapchainTextureFormat(presenter->device, presenter->window) ==
+                        SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
                 frame = makeSmoothFrame(presenter, cmdbuf, guestDuration < 50000000,
-                    recomp_ios_frontend_frame(), available);
-                presenter->smoothMidpoints += available && frame == presenter->smoothOutput;
+                    frontend, available, direct ? swapchain_tex : nullptr);
+                midpointDirect = direct && frame == swapchain_tex;
+                presenter->smoothDirect += midpointDirect;
+                presenter->smoothMidpoints += available && frame != presenter->backbuffer_resolve;
                 presenter->smoothRepeats += available && frame == presenter->backbuffer_resolve;
                 presenter->smoothMissed += !available;
             }
@@ -3747,7 +3760,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 #endif
         shown = frame;
         if (phase == 0 && (!acquired || !swapchain_tex)) continue;
-        if (presenter->gamma_enabled) {
+        if (!midpointDirect && presenter->gamma_enabled) {
             SDL_GPUColorTargetInfo gamma_target{};
             gamma_target.texture = presenter->gamma_target;
             gamma_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
@@ -3764,68 +3777,70 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
         if (acquired) {
             if (swapchain_tex && swap_w > 0 && swap_h > 0) {
-                SDL_GPUBlitInfo blit{};
-                blit.destination.texture = swapchain_tex;
+                if (!midpointDirect) {
+                    SDL_GPUBlitInfo blit{};
+                    blit.destination.texture = swapchain_tex;
 
-                float src_aspect = static_cast<float>(
-                    presentClientWidth(presenter, mainHeight(presenter))) / mainHeight(presenter);
+                    float src_aspect = static_cast<float>(
+                        presentClientWidth(presenter, mainHeight(presenter))) / mainHeight(presenter);
 #ifdef RECOMP_IOS_LIFECYCLE
-                const bool frontend = recomp_ios_frontend_frame();
-                src_aspect = frontend ? iosUiAspect : static_cast<float>(swap_w) / swap_h;
+                    const bool frontend = recomp_ios_frontend_frame();
+                    src_aspect = frontend ? iosUiAspect : static_cast<float>(swap_w) / swap_h;
 #endif
-                const float dst_aspect = static_cast<float>(swap_w) / swap_h;
-                int dst_x = 0, dst_y = 0, dst_w = swap_w, dst_h = swap_h;
-                if (dst_aspect > src_aspect) {
-                    dst_w = static_cast<int>(swap_h * src_aspect + 0.5f);
-                    dst_x = (swap_w - dst_w) / 2;
-                } else {
-                    dst_h = static_cast<int>(swap_w / src_aspect + 0.5f);
-                    dst_y = (swap_h - dst_h) / 2;
-                }
+                    const float dst_aspect = static_cast<float>(swap_w) / swap_h;
+                    int dst_x = 0, dst_y = 0, dst_w = swap_w, dst_h = swap_h;
+                    if (dst_aspect > src_aspect) {
+                        dst_w = static_cast<int>(swap_h * src_aspect + 0.5f);
+                        dst_x = (swap_w - dst_w) / 2;
+                    } else {
+                        dst_h = static_cast<int>(swap_w / src_aspect + 0.5f);
+                        dst_y = (swap_h - dst_h) / 2;
+                    }
 
-                /* A picture well above the window's size blits from the mip
-                   that matches it, built from a copy of what is shown. */
-                SDL_GPUTexture *source = shown;
-                uint32_t source_w = mainWidth(presenter);
-                uint32_t source_h = mainHeight(presenter);
-                uint32_t mip = presentMipLevel(source_w, source_h,
-                    static_cast<uint32_t>(dst_w), static_cast<uint32_t>(dst_h));
-                SDL_GPUCopyPass *mip_pass = mip != 0u && ensurePresentTexture(presenter)
-                    ? SDL_BeginGPUCopyPass(cmdbuf) : nullptr;
-                if (mip_pass != nullptr) {
-                    const SDL_GPUTextureLocation from{shown, 0, 0, 0, 0, 0};
-                    const SDL_GPUTextureLocation to{presenter->present_texture, 0, 0, 0, 0, 0};
-                    SDL_CopyGPUTextureToTexture(mip_pass, &from, &to, source_w, source_h, 1, false);
-                    SDL_EndGPUCopyPass(mip_pass);
-                    SDL_GenerateMipmapsForGPUTexture(cmdbuf, presenter->present_texture);
-                    source = presenter->present_texture;
-                    source_w = (std::max)(source_w >> mip, 1u);
-                    source_h = (std::max)(source_h >> mip, 1u);
-                } else {
-                    mip = 0u;
-                }
-                blit.source.texture = source;
-                blit.source.mip_level = mip;
-                blit.source.w = source_w;
+                    /* A picture well above the window's size blits from the mip
+                       that matches it, built from a copy of what is shown. */
+                    SDL_GPUTexture *source = shown;
+                    uint32_t source_w = mainWidth(presenter);
+                    uint32_t source_h = mainHeight(presenter);
+                    uint32_t mip = presentMipLevel(source_w, source_h,
+                        static_cast<uint32_t>(dst_w), static_cast<uint32_t>(dst_h));
+                    SDL_GPUCopyPass *mip_pass = mip != 0u && ensurePresentTexture(presenter)
+                        ? SDL_BeginGPUCopyPass(cmdbuf) : nullptr;
+                    if (mip_pass != nullptr) {
+                        const SDL_GPUTextureLocation from{shown, 0, 0, 0, 0, 0};
+                        const SDL_GPUTextureLocation to{presenter->present_texture, 0, 0, 0, 0, 0};
+                        SDL_CopyGPUTextureToTexture(mip_pass, &from, &to, source_w, source_h, 1, false);
+                        SDL_EndGPUCopyPass(mip_pass);
+                        SDL_GenerateMipmapsForGPUTexture(cmdbuf, presenter->present_texture);
+                        source = presenter->present_texture;
+                        source_w = (std::max)(source_w >> mip, 1u);
+                        source_h = (std::max)(source_h >> mip, 1u);
+                    } else {
+                        mip = 0u;
+                    }
+                    blit.source.texture = source;
+                    blit.source.mip_level = mip;
+                    blit.source.w = source_w;
 #ifdef RECOMP_IOS_LIFECYCLE
-                if (frontend && presenter->widescreen) {
-                    // The guest texture can be anamorphic at 1x. Crop against
-                    // the logical display aspect so 16:9 preserves proportions.
-                    const float fraction = iosUiCanvasFraction(presenter);
-                    blit.source.w = std::clamp(
-                        static_cast<uint32_t>(source_w * fraction + 0.5), 1u, source_w);
-                    blit.source.x = (source_w - blit.source.w) / 2u;
-                }
+                    if (frontend && presenter->widescreen) {
+                        // The guest texture can be anamorphic at 1x. Crop against
+                        // the logical display aspect so 16:9 preserves proportions.
+                        const float fraction = iosUiCanvasFraction(presenter);
+                        blit.source.w = std::clamp(
+                            static_cast<uint32_t>(source_w * fraction + 0.5), 1u, source_w);
+                        blit.source.x = (source_w - blit.source.w) / 2u;
+                    }
 #endif
-                blit.source.h = source_h;
-                blit.destination.x = dst_x;
-                blit.destination.y = dst_y;
-                blit.destination.w = dst_w;
-                blit.destination.h = dst_h;
-                blit.load_op = SDL_GPU_LOADOP_CLEAR;
-                blit.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
-                blit.filter = SDL_GPU_FILTER_LINEAR;
-                SDL_BlitGPUTexture(cmdbuf, &blit);
+                    blit.source.h = source_h;
+                    blit.destination.x = dst_x;
+                    blit.destination.y = dst_y;
+                    blit.destination.w = dst_w;
+                    blit.destination.h = dst_h;
+                    blit.load_op = SDL_GPU_LOADOP_CLEAR;
+                    blit.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
+                    blit.filter = SDL_GPU_FILTER_LINEAR;
+                    SDL_BlitGPUTexture(cmdbuf, &blit);
+                }
                 // The runtime's overlay text goes on the window, not the
                 // game's back buffer, which the game reads back as its front
                 // buffer.
@@ -3838,6 +3853,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 
         #ifdef RECOMP_IOS_LIFECYCLE
         if (phase == 1 && recomp_ios_guide_open()) {
+            smooth = false;
             presenter->smoothHistoryValid = false;
             if (!presenter->guideClockPaused) {
                 recomp_xapi_set_guide_paused(true);
@@ -3874,6 +3890,14 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
         }
 
+#ifdef RECOMP_IOS_LIFECYCLE
+        // Let the midpoint command buffer finish without waiting for this
+        // full-resolution copy. It is ordered before the next guest frame.
+        if (smooth && presenter->midEnabled) {
+            presenter->smoothHistoryValid = copySceneColor(
+                presenter, presenter->backbuffer_resolve, presenter->smoothHistory);
+        }
+#endif
         if (presenter->frontbuffer_copy && presenter->frontbuffer_used) {
             SDL_GPUCopyPass *copypass = SDL_BeginGPUCopyPass(cmdbuf);
             if (copypass) {
@@ -4574,6 +4598,7 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
     releaseSmoothTextures(p);
     if (p->smoothMotionPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothMotionPipeline);
     if (p->smoothBlendPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothBlendPipeline);
+    if (p->smoothGammaPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothGammaPipeline);
 #endif
     if (p->backbuffer_color) SDL_ReleaseGPUTexture(p->device, p->backbuffer_color);
     if (p->backbuffer_depth) SDL_ReleaseGPUTexture(p->device, p->backbuffer_depth);

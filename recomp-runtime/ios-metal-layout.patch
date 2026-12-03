@@ -1,8 +1,8 @@
 diff --git a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
-index a057eab..ea4e8e0 100644
+index a057eab..3494072 100644
 --- a/src/gpu/metal/SDL_gpu_metal.m
 +++ b/src/gpu/metal/SDL_gpu_metal.m
-@@ -3858,6 +3858,23 @@ static bool METAL_WaitForSwapchain(
+@@ -3858,6 +3858,30 @@ static bool METAL_WaitForSwapchain(
      }
  }
 
@@ -10,6 +10,9 @@ index a057eab..ea4e8e0 100644
 +static SDL_AtomicInt DOA3_DisplayedDrawables;
 +static SDL_AtomicInt DOA3_PendingSmoothDrawables;
 +static Uint64 DOA3_NextDisplaySample;
++static Uint32 DOA3_ReservedSlotMisses;
++static Uint32 DOA3_BusyFenceMisses;
++static Uint32 DOA3_NoDrawableMisses;
 +
 +static void DOA3_PublishDisplayCount(void)
 +{
@@ -18,6 +21,10 @@ index a057eab..ea4e8e0 100644
 +        char total[32];
 +        SDL_snprintf(total, sizeof(total), "%d", SDL_GetAtomicInt(&DOA3_DisplayedDrawables));
 +        SDL_SetHint("DOA3_IOS_DISPLAYED_DRAWABLES", total);
++        char misses[96];
++        SDL_snprintf(misses, sizeof(misses), "reserve:%u,fence:%u,empty:%u",
++                     DOA3_ReservedSlotMisses, DOA3_BusyFenceMisses, DOA3_NoDrawableMisses);
++        SDL_SetHint("DOA3_IOS_DRAWABLE_MISSES", misses);
 +        DOA3_NextDisplaySample = now + SDL_NS_PER_SECOND;
 +    }
 +}
@@ -26,7 +33,17 @@ index a057eab..ea4e8e0 100644
  static bool METAL_INTERNAL_AcquireSwapchainTexture(
      bool block,
      SDL_GPUCommandBuffer *commandBuffer,
-@@ -3924,7 +3941,30 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
+@@ -3912,6 +3936,9 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
+                 if (!METAL_QueryFence(
+                         (SDL_GPURenderer *)metalCommandBuffer->renderer,
+                         windowData->inFlightFences[windowData->frameCounter])) {
++#if defined(SDL_PLATFORM_IOS)
++                    ++DOA3_BusyFenceMisses;
++#endif
+                     return true;
+                 }
+             }
+@@ -3924,7 +3951,36 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
          }
 
          // Get the drawable and its underlying texture
@@ -38,6 +55,7 @@ index a057eab..ea4e8e0 100644
 +            // midpoint must not force the guest to wait for a drawable.
 +            const int drawableLimit = (int)windowData->layer.maximumDrawableCount;
 +            if (!block && SDL_GetAtomicInt(&DOA3_PendingSmoothDrawables) >= drawableLimit - 1) {
++                ++DOA3_ReservedSlotMisses;
 +                return true;
 +            }
 +        }
@@ -49,7 +67,12 @@ index a057eab..ea4e8e0 100644
 +        }
 +#endif
          windowData->drawable = [windowData->layer nextDrawable];
-+        if (!windowData->drawable) return true;
++        if (!windowData->drawable) {
++#if defined(SDL_PLATFORM_IOS)
++            if (!block) ++DOA3_NoDrawableMisses;
++#endif
++            return true;
++        }
 +        windowData->textureContainer.header.info.width = (Uint32)windowData->drawable.texture.width;
 +        windowData->textureContainer.header.info.height = (Uint32)windowData->drawable.texture.height;
 +        if (swapchainTextureWidth) *swapchainTextureWidth = windowData->textureContainer.header.info.width;
@@ -57,7 +80,7 @@ index a057eab..ea4e8e0 100644
          windowData->texture.handle = [windowData->drawable texture];
 
          // Set up presentation
-@@ -4074,7 +4114,19 @@ static bool METAL_Submit(
+@@ -4074,7 +4130,19 @@ static bool METAL_Submit(
          // Enqueue present requests, if applicable
          for (Uint32 i = 0; i < metalCommandBuffer->windowDataCount; i += 1) {
              MetalWindowData *windowData = metalCommandBuffer->windowDatas[i];
