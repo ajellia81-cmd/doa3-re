@@ -132,7 +132,9 @@ void drawButtonBadge(ImDrawList *draw, ImVec2 center, float height, int index, c
     const ImVec2 lo(center.x-halfWidth,center.y-height*.5f);
     const ImVec2 hi(center.x+halfWidth,center.y+height*.5f);
     draw->AddRectFilled(lo,hi,IM_COL32(13,26,43,255),height*.22f);
-    draw->AddRect(lo,hi,tint,height*.22f,0,height*.045f);
+    if (index != 0) {
+        draw->AddRect(lo,hi,tint,height*.22f,0,height*.045f);
+    }
     const float fontSize = height*.61f;
     auto *font = ImGui::GetFont();
     const ImVec2 textSize = font->CalcTextSizeA(fontSize,1000.f,0.f,label);
