@@ -468,7 +468,7 @@ struct RecompD3dPresenter {
     Uint64 lastGuestPresent = 0;
     unsigned smoothFrames = 0, smoothNative = 0, smoothMidpoints = 0, smoothRepeats = 0;
     unsigned smoothMissed = 0, smoothLateFrames = 0;
-    double smoothMaxFrameMs = 0, smoothMaxAcquireMs = 0;
+    double smoothMaxFrameMs = 0, smoothMaxMidpointAcquireMs = 0, smoothMaxNativeAcquireMs = 0;
 #endif
     bool guideClockPaused = false;
 #ifdef RECOMP_IOS_LIFECYCLE
@@ -3700,19 +3700,20 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                     const auto path = std::string(home) + "/Documents/DOA3-smooth-motion.log";
                     if (auto *log = std::fopen(path.c_str(), "a")) {
                         const char *displayed = SDL_GetHint("DOA3_IOS_DISPLAYED_DRAWABLES");
-                        std::fprintf(log, "t=%.3f method=composition frames=%u native=%u midpoint=%u repeat=%u "
-                            "missed=%u late=%u max_frame_ms=%.2f max_acquire_ms=%.2f water=%d size=%ux%u displayed_total=%s\n",
+                        std::fprintf(log, "t=%.3f method=composition-paced frames=%u native=%u midpoint=%u repeat=%u "
+                            "missed=%u late=%u max_frame_ms=%.2f max_mid_acquire_ms=%.2f "
+                            "max_native_acquire_ms=%.2f water=%d size=%ux%u displayed_total=%s\n",
                             presentStart / 1e9, presenter->smoothFrames, presenter->smoothNative,
                             presenter->smoothMidpoints, presenter->smoothRepeats, presenter->smoothMissed,
-                            presenter->smoothLateFrames, presenter->smoothMaxFrameMs, presenter->smoothMaxAcquireMs,
-                            int(waterDepthWanted(presenter)), mainWidth(presenter), mainHeight(presenter),
+                            presenter->smoothLateFrames, presenter->smoothMaxFrameMs, presenter->smoothMaxMidpointAcquireMs,
+                            presenter->smoothMaxNativeAcquireMs, int(waterDepthWanted(presenter)), mainWidth(presenter), mainHeight(presenter),
                             displayed ? displayed : "unavailable");
                         std::fclose(log);
                     }
                 }
                 presenter->smoothFrames = presenter->smoothNative = presenter->smoothMidpoints = 0;
                 presenter->smoothMissed = presenter->smoothLateFrames = presenter->smoothRepeats = 0;
-                presenter->smoothMaxFrameMs = presenter->smoothMaxAcquireMs = 0;
+                presenter->smoothMaxFrameMs = presenter->smoothMaxMidpointAcquireMs = presenter->smoothMaxNativeAcquireMs = 0;
             }
         }
 #endif
@@ -3730,8 +3731,9 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         const bool acquired = acquire(cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
 #ifdef RECOMP_IOS_LIFECYCLE
         if (presenter->midEnabled) {
-            presenter->smoothMaxAcquireMs = std::max(presenter->smoothMaxAcquireMs,
-                (SDL_GetTicksNS() - acquireStart) / 1e6);
+            double &longestAcquire = phase == 0 ? presenter->smoothMaxMidpointAcquireMs :
+                                                  presenter->smoothMaxNativeAcquireMs;
+            longestAcquire = std::max(longestAcquire, (SDL_GetTicksNS() - acquireStart) / 1e6);
             presenter->smoothNative += acquired && swapchain_tex && phase == 1;
             if (phase == 0) {
                 const bool available = acquired && swapchain_tex && swap_w && swap_h;

@@ -597,8 +597,15 @@ static void present_frame(uint32_t entry_esp, RecompD3dFrameResult result)
             if (resolved) recomp_d3d_overlay_hooks[i](&target);
         }
     }
+#if defined(RECOMP_IOS_APP) || (defined(TARGET_OS_IOS) && TARGET_OS_IOS)
+    /* Submit the Metal work before the 60 Hz wait so drawable scheduling
+       and the guest's idle time can overlap. */
+    presenter_error = recomp_d3d_frame_adapter_submit(&result.command);
+    if (presenter_error == RECOMP_D3D_PRESENTER_OK) recomp_d3d_wait_present();
+#else
     recomp_d3d_wait_present();
     presenter_error = recomp_d3d_frame_adapter_submit(&result.command);
+#endif
     if (!present_suppressed) {
         last_present = result.command;
         have_last_present = true;

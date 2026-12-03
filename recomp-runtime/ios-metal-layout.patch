@@ -1,13 +1,14 @@
 diff --git a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
-index a057eab..4b4f3e5 100644
+index a057eab..ea4e8e0 100644
 --- a/src/gpu/metal/SDL_gpu_metal.m
 +++ b/src/gpu/metal/SDL_gpu_metal.m
-@@ -3858,6 +3858,22 @@ static bool METAL_WaitForSwapchain(
+@@ -3858,6 +3858,23 @@ static bool METAL_WaitForSwapchain(
      }
  }
 
 +#if defined(SDL_PLATFORM_IOS)
 +static SDL_AtomicInt DOA3_DisplayedDrawables;
++static SDL_AtomicInt DOA3_PendingSmoothDrawables;
 +static Uint64 DOA3_NextDisplaySample;
 +
 +static void DOA3_PublishDisplayCount(void)
@@ -25,13 +26,20 @@ index a057eab..4b4f3e5 100644
  static bool METAL_INTERNAL_AcquireSwapchainTexture(
      bool block,
      SDL_GPUCommandBuffer *commandBuffer,
-@@ -3924,7 +3940,23 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
+@@ -3924,7 +3941,30 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
          }
 
          // Get the drawable and its underlying texture
 +#if defined(SDL_PLATFORM_IOS)
 +        if (SDL_GetHintBoolean("DOA3_IOS_SMOOTH_REFRESH", false)) {
 +            DOA3_PublishDisplayCount();
++            // A GPU fence can signal before the layer recycles the drawable.
++            // Keep the last slot for the original guest frame; the optional
++            // midpoint must not force the guest to wait for a drawable.
++            const int drawableLimit = (int)windowData->layer.maximumDrawableCount;
++            if (!block && SDL_GetAtomicInt(&DOA3_PendingSmoothDrawables) >= drawableLimit - 1) {
++                return true;
++            }
 +        }
 +        id view = windowData->layer.delegate;
 +        SEL sync = NSSelectorFromString(@"syncFullscreenDrawable");
@@ -49,14 +57,16 @@ index a057eab..4b4f3e5 100644
          windowData->texture.handle = [windowData->drawable texture];
 
          // Set up presentation
-@@ -4074,7 +4106,17 @@ static bool METAL_Submit(
+@@ -4074,7 +4114,19 @@ static bool METAL_Submit(
          // Enqueue present requests, if applicable
          for (Uint32 i = 0; i < metalCommandBuffer->windowDataCount; i += 1) {
              MetalWindowData *windowData = metalCommandBuffer->windowDatas[i];
 -            [metalCommandBuffer->handle presentDrawable:windowData->drawable];
 +#if defined(SDL_PLATFORM_IOS)
 +            if (SDL_GetHintBoolean("DOA3_IOS_SMOOTH_REFRESH", false)) {
++                SDL_AddAtomicInt(&DOA3_PendingSmoothDrawables, 1);
 +                [windowData->drawable addPresentedHandler:^(id<MTLDrawable> drawable) {
++                    SDL_AddAtomicInt(&DOA3_PendingSmoothDrawables, -1);
 +                    if (drawable.presentedTime > 0) SDL_AddAtomicInt(&DOA3_DisplayedDrawables, 1);
 +                }];
 +                [metalCommandBuffer->handle presentDrawable:windowData->drawable afterMinimumDuration:1.0 / 120.0];

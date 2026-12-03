@@ -1,6 +1,10 @@
 #include "d3d_vblank.h"
 #include "xapi_time_adapter.h"
 
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -106,7 +110,18 @@ void recomp_d3d_wait_vblank(void)
     // Keep the deadline local across guest switches and nested waits.
     const auto now = guest_now();
     if (last_vblank <= now) {
+#if defined(RECOMP_IOS_APP) || (defined(TARGET_OS_IOS) && TARGET_OS_IOS)
+        // A late frame already consumed its 60 Hz interval. The display
+        // pipeline paces scanout independently, so do not turn a small
+        // overrun into a wait for the next whole guest refresh. Preserve
+        // the existing deadline for other fibers already waiting on it.
+        if (last_vblank <= completed_vblank) {
+            const auto next = completed_vblank + interval;
+            last_vblank = next < now ? now : next;
+        }
+#else
         last_vblank += interval * ((now - last_vblank) / interval + 1);
+#endif
     }
     const auto deadline = last_vblank;
     const auto deadline_ns = static_cast<uint64_t>(
