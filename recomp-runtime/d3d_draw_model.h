@@ -185,7 +185,6 @@ struct RecompD3dPresenterDrawCommand;
    Slots 78-83 (target texel size, scene flags) are the presenter's. Returns
    false when the world or view-projection matrix is singular, so the scene
    cannot be traced. */
-bool recomp_d3d_water_view_projection(const float world[16], const float transform[16], float out[32]);
 bool recomp_d3d_water_constants(const struct RecompD3dPresenterDrawCommand *draw, float out[88]);
 
 #ifdef __cplusplus

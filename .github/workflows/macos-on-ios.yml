@@ -135,6 +135,21 @@ jobs:
           )"
           test -d "$DEVELOPER_DIR"
           xcrun --sdk iphoneos --show-sdk-version
+          python3 - "$RUNNER_TEMP/doa3-smooth.metal" <<'PY_METAL'
+          from pathlib import Path
+          import sys
+          source = Path("recomp-runtime/ios_smooth_motion.inc").read_text()
+          shader = source.split('R"(', 1)[1].split(')";', 1)[0]
+          Path(sys.argv[1]).write_text(shader)
+          PY_METAL
+          if ! xcrun --sdk iphoneos metal -c "$RUNNER_TEMP/doa3-smooth.metal" \
+            -o "$RUNNER_TEMP/doa3-smooth.air" >"$RUNNER_TEMP/doa3-metal.log" 2>&1; then
+            cat "$RUNNER_TEMP/doa3-metal.log"
+            if ! grep -Eqi 'missing Metal Toolchain|unable to find utility "metal"' "$RUNNER_TEMP/doa3-metal.log"; then
+              exit 1
+            fi
+            echo '::warning::Offline Metal compiler unavailable on this runner.'
+          fi
           python3 "$RUNNER_TEMP/compat/tools/convert_app.py" "$mac" "$app" com.doa3re.ios --profile /dev/null --identity - --team UNSIGNED --no-metal-hud
           git -C "$RUNNER_TEMP/sdl" apply "$GITHUB_WORKSPACE/recomp-runtime/ios-metal-layout.patch"
           cmake -S "$RUNNER_TEMP/sdl" -B build/sdl-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF

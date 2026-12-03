@@ -370,19 +370,6 @@ static bool invert4(const float *m, float *out)
     return true;
 }
 
-static bool water_view_projection(const float inverse_world[16], const float transform[16], float out[32])
-{
-    multiply4(inverse_world, transform, out);
-    return invert4(out, out + 16);
-}
-
-bool recomp_d3d_water_view_projection(const float world[16], const float transform[16], float out[32])
-{
-    float inverse_world[16];
-    if (!invert4(world, inverse_world)) return false;
-    return water_view_projection(inverse_world, transform, out);
-}
-
 bool recomp_d3d_water_constants(const RecompD3dPresenterDrawCommand *draw, float out[88])
 {
     const RecompD3dWater *water = &draw->water;
@@ -399,12 +386,13 @@ bool recomp_d3d_water_constants(const RecompD3dPresenterDrawCommand *draw, float
     float inverse_world[16];
     const bool world = invert4(water->world, inverse_world);
     if (world) {
+        multiply4(inverse_world, draw->transform, out + 28);
         multiply4(inverse_world, draw->reflection_world_view, out + 60);
     }
     out[76] = water->flow[0];
     out[77] = water->flow[1];
     memcpy(out + 84, water->sun_color, sizeof water->sun_color);
-    return world && water_view_projection(inverse_world, draw->transform, out + 28);
+    return world && invert4(out + 28, out + 44);
 }
 
 bool recomp_d3d_quad_native_edges(
