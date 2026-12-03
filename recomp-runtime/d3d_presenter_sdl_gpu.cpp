@@ -46,6 +46,7 @@ constexpr uint32_t kInitialIndexCapacity = 16u * 1024u * 1024u;  // 16 MB
 // fixed-function lighting block. SDL's Vulkan backend binds 4 KB per uniform
 // slot, so vertex program constants live in their own slot.
 constexpr uint32_t kHeaderUniformFloats = 248u;  // water block, then fog_params, fog_color, texcoord_clamp
+constexpr uint32_t kWaterUniformStart = kHeaderUniformFloats - 12u - 88u;
 constexpr uint32_t kLightingUniformFloats = kHeaderUniformFloats;
 constexpr uint32_t kTransformUniformFloats = 580u;
 constexpr uint32_t kProgramConstantFloats = 192u * 4u;
@@ -143,8 +144,7 @@ float3 water_world_at(float2 uv, float d, constant TransformUniforms &u) {
     float4 w = u.water_inv_view_proj * float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, d, 1.0);
     return w.xyz / w.w;
 }
-float2 water_project(float3 p, thread float &z, constant TransformUniforms &u) {
-    float4 c = u.water_view_proj * float4(p, 1.0);
+float2 water_project(float4 c, thread float &z) {
     z = c.w > 0.0 ? c.z / c.w : -1.0;
     return float2(c.x / c.w * 0.5 + 0.5, 0.5 - c.y / c.w * 0.5);
 }
@@ -152,26 +152,30 @@ float3 water_trace(float3 p, float3 r, float2 pixel, thread float &hit, constant
                    texture2d<float> color, sampler color_sampler, depth2d<float> depth) {
     hit = 0.0;
     float stride = 0.06, travelled = stride * fract(52.9829 * fract(dot(pixel, float2(0.06711, 0.00584))));
-    float3 last = p;
+    const float4 clip_origin = u.water_view_proj * float4(p, 1.0);
+    const float4 clip_dir = u.water_view_proj * float4(r, 0.0);
+    float last = 0.0;
     for (int i = 0; i < 24; ++i) {
-        float3 q = p + r * travelled;
-        float z; float2 uv = water_project(q, z, u);
+        float z; float2 uv = water_project(clip_origin + clip_dir * travelled, z);
         if (any(uv < 0.0) || any(uv > 1.0) || z < 0.0 || z > 1.0) break;
         float scene = water_depth_at(uv, u, depth);
-        float3 seen = water_world_at(uv, scene, u);
-        // The scene depth holds the bed under the water; a hit there is not a reflection.
-        if (z > scene && seen.y > p.y - 0.02 && distance(seen, q) < 2.0 * stride + 0.05) {
-            float3 a = last, b = q;
-            for (int j = 0; j < 4; ++j) {
-                float3 m = 0.5 * (a + b); float mz; float2 muv = water_project(m, mz, u);
-                if (mz > water_depth_at(muv, u, depth)) b = m; else a = m;
+        if (z > scene) {
+            // The scene depth holds the bed under the water; a hit there is not a reflection.
+            float3 seen = water_world_at(uv, scene, u);
+            float3 q = p + r * travelled;
+            if (seen.y > p.y - 0.02 && distance(seen, q) < 2.0 * stride + 0.05) {
+                float a = last, b = travelled;
+                for (int j = 0; j < 4; ++j) {
+                    float m = 0.5 * (a + b); float mz; float2 muv = water_project(clip_origin + clip_dir * m, mz);
+                    if (mz > water_depth_at(muv, u, depth)) b = m; else a = m;
+                }
+                uv = water_project(clip_origin + clip_dir * b, z);
+                float2 edge = saturate((0.5 - abs(uv - 0.5)) * 12.0);
+                hit = edge.x * edge.y;
+                return color.sample(color_sampler, uv, level(0.0)).rgb;
             }
-            uv = water_project(b, z, u);
-            float2 edge = saturate((0.5 - abs(uv - 0.5)) * 12.0);
-            hit = edge.x * edge.y;
-            return color.sample(color_sampler, uv, level(0.0)).rgb;
         }
-        last = q; travelled += stride; stride *= 1.25;
+        last = travelled; travelled += stride; stride *= 1.25;
     }
     return float3(0.0);
 }
@@ -332,7 +336,12 @@ bool isSwizzledTextureFormat(uint32_t format_byte)
 struct PoseSample {
     const void *vertices = nullptr;
     uint32_t texture = 0, count = 0, fvf = 0, first = 0;
+    uint32_t geometry = 0;
+    SDL_GPUGraphicsPipeline *pipeline = nullptr;
     float matrix[64]{};
+    float viewport[6]{};
+    float waterEye[4]{};
+    float squeeze = 1.0f;
 };
 
 struct QueuedDraw {
@@ -346,6 +355,7 @@ struct QueuedDraw {
     int32_t base_vertex = 0;
     SDL_GPUTexture *texture = nullptr;
     SDL_GPUTexture *mask_texture = nullptr;
+    SDL_GPUTexture *midpoint_texture = nullptr;
     SDL_GPUSampler *sampler0 = nullptr;
     SDL_GPUSampler *sampler1 = nullptr;
     uint32_t constant_color = 0;
@@ -358,6 +368,8 @@ struct QueuedDraw {
     uint32_t vs_uniform_size = 0;
     uint32_t fs_uniform_size = 0;
     uint32_t program_offset = 0;
+    uint32_t midpoint_fragment_offset = UINT32_MAX;
+    bool midpoint_water_scene = false;
     // Modern water: this draw reads the scene textures, or also renders into water_depth.
     bool water_scene = false;
     SDL_GPUGraphicsPipeline *water_depth_pipeline = nullptr;
@@ -462,14 +474,21 @@ struct RecompD3dPresenter {
     SDL_GPUTexture *backbuffer_color = nullptr;
     SDL_GPUTexture *midColor = nullptr, *midDepth = nullptr;
     bool midCapable = false, midEnabled = false, midReady = false;
-    bool submittedMidpoint = false;
+    SDL_GPUTexture *midBackbufferCopy = nullptr;
+    SDL_GPUTexture *midWaterColor = nullptr, *midWaterDepth = nullptr;
+    bool midWaterDepthLive = false;
+    bool midDepthReady = false;
+    bool midBudgetBlocked = false;
+    unsigned lateFrameStreak = 0;
+    unsigned midBudgetFrames = 0;
 #ifdef RECOMP_IOS_LIFECYCLE
     Uint64 nextSmoothDiagnostic = 0;
     unsigned smoothDraws = 0, smoothBlends = 0, smoothMidpoints = 0;
     unsigned smoothLateFrames = 0, smoothFrames = 0;
+    unsigned smoothNative = 0, smoothMissed = 0, smoothMatched = 0;
+    unsigned smoothBudget = 0, smoothWaterReplays = 0, smoothFeedback = 0;
     double smoothMaxFrameMs = 0, smoothMaxAcquireMs = 0;
 #endif
-    bool midpointUnsafe = false;
     bool guideClockPaused = false;
 #ifdef RECOMP_IOS_LIFECYCLE
     SDL_GPUTransferBuffer *buttonStrip = nullptr;
@@ -478,8 +497,7 @@ struct RecompD3dPresenter {
     unsigned buttonStripWidth = 0, buttonStripHeight = 0, buttonStripStride = 0;
     unsigned buttonStripTop = 0, buttonStripFrameHeight = 0;
 #endif
-    Uint64 lastGuestPresent = 0, skipMidpointsUntil = 0;
-    uint32_t midWidth = 0, midHeight = 0;
+    Uint64 lastGuestPresent = 0;
     std::vector<PoseSample> previousPose, currentPose;
     SDL_GPUTexture *backbuffer_depth = nullptr;
     SDL_GPUTexture *backbuffer_resolve = nullptr;
@@ -919,6 +937,44 @@ bool ensureWaterTargets(RecompD3dPresenter *p)
         p->water_depth = SDL_CreateGPUTexture(p->device, &info);
     }
     return p->water_depth != nullptr;
+}
+
+void releaseMidpointTargets(RecompD3dPresenter *p)
+{
+    for (SDL_GPUTexture **texture : {&p->midColor, &p->midDepth, &p->midBackbufferCopy,
+                                    &p->midWaterColor, &p->midWaterDepth}) {
+        if (*texture) SDL_ReleaseGPUTexture(p->device, *texture);
+        *texture = nullptr;
+    }
+    p->midReady = p->midDepthReady = p->midWaterDepthLive = false;
+    p->previousPose.clear();
+    p->currentPose.clear();
+}
+
+SDL_GPUTexture *createMidpointTarget(RecompD3dPresenter *p, SDL_GPUTextureFormat format,
+    SDL_GPUTextureUsageFlags usage, uint32_t levels = 1)
+{
+    SDL_GPUTextureCreateInfo info{};
+    info.type = SDL_GPU_TEXTURETYPE_2D;
+    info.format = format;
+    info.usage = usage;
+    info.width = mainWidth(p);
+    info.height = mainHeight(p);
+    info.layer_count_or_depth = 1;
+    info.num_levels = levels;
+    return SDL_CreateGPUTexture(p->device, &info);
+}
+
+bool copySceneColor(RecompD3dPresenter *p, SDL_GPUTexture *from, SDL_GPUTexture *to)
+{
+    if (!from || !to) return false;
+    auto *copy = SDL_BeginGPUCopyPass(getCommandBuffer(p));
+    if (!copy) return false;
+    const SDL_GPUTextureLocation source{from, 0, 0, 0, 0, 0};
+    const SDL_GPUTextureLocation destination{to, 0, 0, 0, 0, 0};
+    SDL_CopyGPUTextureToTexture(copy, &source, &destination, mainWidth(p), mainHeight(p), 1, false);
+    SDL_EndGPUCopyPass(copy);
+    return true;
 }
 
 void unindexTexture(RecompD3dPresenter *presenter, uint32_t slot)
@@ -2859,7 +2915,9 @@ void flushSegment(RecompD3dPresenter *presenter)
         depth_info.stencil_store_op = SDL_GPU_STOREOP_STORE;
     }
 
-    for (int passIndex = 0; passIndex <= int(is_main && presenter->midReady); ++passIndex) {
+    const bool replay = is_main && presenter->midReady &&
+        (!use_depth || (seg.target_depth == presenter->backbuffer_depth && presenter->midDepthReady));
+    for (int passIndex = 0; passIndex <= int(replay); ++passIndex) {
     const bool midpoint = passIndex == 1;
     if (midpoint) {
         color_info.texture = presenter->midColor;
@@ -2867,8 +2925,8 @@ void flushSegment(RecompD3dPresenter *presenter)
     }
     SDL_GPURenderPass *rpass = SDL_BeginGPURenderPass(cmdbuf, &color_info, 1, use_depth ? &depth_info : nullptr);
     if (rpass) {
-        const float targetW = midpoint ? static_cast<float>(presenter->midWidth) : seg.target_w;
-        const float targetH = midpoint ? static_cast<float>(presenter->midHeight) : seg.target_h;
+        const float targetW = seg.target_w;
+        const float targetH = seg.target_h;
         SDL_GPUViewport viewport{0.0f, 0.0f, targetW, targetH, 0.0f, 1.0f};
         SDL_SetGPUViewport(rpass, &viewport);
         SDL_Rect scissor{0, 0, static_cast<int>(targetW), static_cast<int>(targetH)};
@@ -2927,28 +2985,34 @@ void flushSegment(RecompD3dPresenter *presenter)
                 last_program_offset = q.program_offset;
             }
 
-            if (q.uniform_offset != last_fs_offset || q.fs_uniform_size != last_fs_size) {
-                SDL_PushGPUFragmentUniformData(cmdbuf, 0, &seg.uniform_data[q.uniform_offset], q.fs_uniform_size * sizeof(float));
-                last_fs_offset = q.uniform_offset;
+            const bool alternate_water = midpoint && q.midpoint_fragment_offset != UINT32_MAX;
+            const uint32_t fragment = alternate_water ? q.midpoint_fragment_offset : q.uniform_offset;
+            if (fragment != last_fs_offset || q.fs_uniform_size != last_fs_size) {
+                SDL_PushGPUFragmentUniformData(cmdbuf, 0, &seg.uniform_data[fragment], q.fs_uniform_size * sizeof(float));
+                last_fs_offset = fragment;
                 last_fs_size = q.fs_uniform_size;
             }
 
-            SDL_GPUTexture *t0 = q.texture ? q.texture : presenter->dummy_texture;
+            SDL_GPUTexture *texture = midpoint && q.midpoint_texture ? q.midpoint_texture : q.texture;
+            SDL_GPUTexture *t0 = texture ? texture : presenter->dummy_texture;
+            const bool sample_water = midpoint ? q.midpoint_water_scene : q.water_scene;
             SDL_GPUTexture *t1 = q.mask_texture ? q.mask_texture : presenter->dummy_texture;
             if (t0 != last_t0 || q.sampler0 != last_s0 || t1 != last_t1 || q.sampler1 != last_s1 ||
-                static_cast<int>(q.water_scene) != last_water) {
+                static_cast<int>(sample_water) != last_water) {
                 SDL_GPUTextureSamplerBinding samplers[4] = {
                     {t0, q.sampler0},
                     {t1, q.sampler1},
-                    {q.water_scene ? presenter->water_color : presenter->dummy_texture, presenter->filter_sampler},
-                    {q.water_scene ? presenter->water_depth : presenter->dummy_texture, presenter->point_sampler}
+                    {sample_water ? (midpoint ? presenter->midWaterColor : presenter->water_color)
+                                   : presenter->dummy_texture, presenter->filter_sampler},
+                    {sample_water ? (midpoint ? presenter->midWaterDepth : presenter->water_depth)
+                                   : presenter->dummy_texture, presenter->point_sampler}
                 };
                 SDL_BindGPUFragmentSamplers(rpass, 0, samplers, 4);
                 last_t0 = t0;
                 last_s0 = q.sampler0;
                 last_t1 = t1;
                 last_s1 = q.sampler1;
-                last_water = q.water_scene;
+                last_water = sample_water;
             }
 
             const uint64_t constant_key = q.constant_color | (uint64_t{q.constant_alpha} << 32);
@@ -2966,12 +3030,6 @@ void flushSegment(RecompD3dPresenter *presenter)
             }
 
             SDL_GPUViewport want = q.viewport.w > 0.0f ? q.viewport : viewport;
-            if (midpoint && q.viewport.w > 0.0f) {
-                want.x *= targetW / seg.target_w;
-                want.w *= targetW / seg.target_w;
-                want.y *= targetH / seg.target_h;
-                want.h *= targetH / seg.target_h;
-            }
             if (std::memcmp(&want, &last_viewport, sizeof want) != 0) {
                 SDL_SetGPUViewport(rpass, &want);
                 last_viewport = want;
@@ -2990,8 +3048,10 @@ void flushSegment(RecompD3dPresenter *presenter)
     }
 
     // Modern water's single-sample depth: the depth-writing draws again, without color.
+    for (int passIndex = 0; passIndex <= int(replay && presenter->midWaterDepthLive); ++passIndex) {
+    const bool midpoint = passIndex == 1;
     SDL_GPUDepthStencilTargetInfo water_info{};
-    water_info.texture = presenter->water_depth;
+    water_info.texture = midpoint ? presenter->midWaterDepth : presenter->water_depth;
     water_info.load_op = SDL_GPU_LOADOP_LOAD;
     water_info.store_op = SDL_GPU_STOREOP_STORE;
     water_info.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
@@ -3009,7 +3069,9 @@ void flushSegment(RecompD3dPresenter *presenter)
             SDL_BindGPUVertexBuffers(water_pass, 0, &vbinding, 1);
             const SDL_GPUBufferBinding ibinding{presenter->draw_index_buffer, seg_i_base + q.index_offset};
             SDL_BindGPUIndexBuffer(water_pass, &ibinding, SDL_GPU_INDEXELEMENTSIZE_16BIT);
-            SDL_PushGPUVertexUniformData(cmdbuf, 0, &seg.uniform_data[q.uniform_offset], q.vs_uniform_size * sizeof(float));
+            const uint32_t pose = midpoint && q.midpoint_offset != UINT32_MAX
+                ? q.midpoint_offset : q.uniform_offset;
+            SDL_PushGPUVertexUniformData(cmdbuf, 0, &seg.uniform_data[pose], q.vs_uniform_size * sizeof(float));
             if (q.program_offset != kNoProgramConstants) {
                 SDL_PushGPUVertexUniformData(cmdbuf, 1, &seg.uniform_data[q.program_offset], kProgramConstantFloats * sizeof(float));
             }
@@ -3028,6 +3090,13 @@ void flushSegment(RecompD3dPresenter *presenter)
         SDL_EndGPURenderPass(water_pass);
     }
 
+    }
+
+    // A main segment with a foreign or uninitialized depth attachment cannot
+    // be partially presented. The next complete clear can seed the replay.
+    if (is_main && presenter->midReady && !replay) {
+        presenter->midReady = presenter->midDepthReady = false;
+    }
     presenter->draw_vertex_used = seg_v_base + seg_v_bytes;
     presenter->draw_index_used = seg_i_base + seg_i_bytes;
 
@@ -3147,6 +3216,7 @@ RecompD3dPresenterError submitShape(RecompD3dPresenter *p, const RecompD3dPresen
     }
     MainTextures old{p->backbuffer_color, p->backbuffer_depth, p->backbuffer_resolve,
         p->backbuffer_copy, p->frontbuffer_copy};
+    releaseMidpointTargets(p);
     releaseMainTextures(p->device, old);
     p->backbuffer_color = p->backbuffer_depth = p->backbuffer_resolve = nullptr;
     p->backbuffer_copy = p->frontbuffer_copy = nullptr;
@@ -3627,33 +3697,35 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 
         SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &color_info, 1, use_depth ? &depth_info : nullptr);
         if (pass) SDL_EndGPURenderPass(pass);
-        if (is_main && presenter->midEnabled && !presenter->midpointUnsafe && !waterDepthWanted(presenter)) {
-            const uint32_t midWidth = std::max(1u,color_w / 2);
-            const uint32_t midHeight = std::max(1u,color_h / 2);
-            if (!presenter->midColor || presenter->midWidth != midWidth || presenter->midHeight != midHeight) {
-                if (presenter->midColor) SDL_ReleaseGPUTexture(presenter->device,presenter->midColor);
-                if (presenter->midDepth) SDL_ReleaseGPUTexture(presenter->device,presenter->midDepth);
-                SDL_GPUTextureCreateInfo spec{};
-                spec.type = SDL_GPU_TEXTURETYPE_2D;
-                spec.width = midWidth; spec.height = midHeight;
-                spec.layer_count_or_depth = spec.num_levels = 1;
-                spec.format = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
-                spec.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
-                presenter->midColor = SDL_CreateGPUTexture(presenter->device,&spec);
-                spec.format = SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT;
-                spec.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET;
-                presenter->midDepth = SDL_CreateGPUTexture(presenter->device,&spec);
-                presenter->midWidth = midWidth; presenter->midHeight = midHeight;
-                presenter->midReady = false;
-                presenter->previousPose.clear();
-                if (!presenter->midColor || !presenter->midDepth) presenter->midEnabled = false;
+        if (is_main && presenter->midEnabled && !presenter->midBudgetBlocked &&
+            (clear.clear_color || presenter->midReady)) {
+            if (!presenter->midColor) {
+                presenter->midColor = createMidpointTarget(presenter, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+                    SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+                presenter->midDepth = createMidpointTarget(presenter, SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT,
+                    SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
+                if (!presenter->midColor || !presenter->midDepth) {
+                    releaseMidpointTargets(presenter);
+                    presenter->midCapable = false;
+                    presenter->midEnabled = false;
+                }
             }
-            if (presenter->midEnabled && (clear.clear_color || presenter->midReady)) {
+            if (presenter->midEnabled) {
                 color_info.texture = presenter->midColor;
                 depth_info.texture = presenter->midDepth;
-                if (auto pass = SDL_BeginGPURenderPass(cmdbuf,&color_info,1,use_depth ? &depth_info : nullptr)) {
-                    SDL_EndGPURenderPass(pass);
+                const bool main_depth = use_depth && target_depth == presenter->backbuffer_depth;
+                // A fresh attachment's untouched aspects have no history.
+                if (main_depth && !presenter->midDepthReady) {
+                    depth_info.load_op = SDL_GPU_LOADOP_CLEAR;
+                    depth_info.clear_depth = clear.clear_depth ? clear.z : 1.0f;
+                    depth_info.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
+                }
+                if (auto *mid = SDL_BeginGPURenderPass(cmdbuf, &color_info, 1, main_depth ? &depth_info : nullptr)) {
+                    SDL_EndGPURenderPass(mid);
                     presenter->midReady = true;
+                    presenter->midDepthReady |= main_depth;
+                } else {
+                    presenter->midReady = false;
                 }
             }
         }
@@ -3670,6 +3742,24 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             SDL_GPURenderPass *water_pass = presenter->water_depth_live
                 ? SDL_BeginGPURenderPass(cmdbuf, nullptr, 0, &water_info) : nullptr;
             if (water_pass) SDL_EndGPURenderPass(water_pass);
+            presenter->midWaterDepthLive = false;
+            if (water_pass && presenter->midReady) {
+                if (!presenter->midWaterColor) {
+                    presenter->midWaterColor = createMidpointTarget(presenter, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+                        SDL_GPU_TEXTUREUSAGE_SAMPLER);
+                }
+                if (!presenter->midWaterDepth) {
+                    presenter->midWaterDepth = createMidpointTarget(presenter, SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                        SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+                }
+                if (presenter->midWaterColor && presenter->midWaterDepth) {
+                    water_info.texture = presenter->midWaterDepth;
+                    if (auto *mid = SDL_BeginGPURenderPass(cmdbuf, nullptr, 0, &water_info)) {
+                        SDL_EndGPURenderPass(mid);
+                        presenter->midWaterDepthLive = true;
+                    }
+                }
+            }
         }
         return RECOMP_D3D_PRESENTER_OK;
     }
@@ -3711,49 +3801,57 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
 #endif
         const Uint64 presentStart = SDL_GetTicksNS();
+        const Uint64 guestDuration = presenter->lastGuestPresent ? presentStart - presenter->lastGuestPresent : 0;
+        presenter->lastGuestPresent = presentStart;
+        if (presenter->midEnabled && !presenter->midBudgetBlocked && guestDuration > 22000000) {
+            ++presenter->lateFrameStreak;
+        } else {
+            presenter->lateFrameStreak = 0;
+        }
+        if (presenter->lateFrameStreak >= 3) {
+            // Recover from sustained overload without locking out a whole
+            // scene after a single transition or resource upload.
+            presenter->midBudgetFrames = 2;
+            presenter->lateFrameStreak = 0;
+        }
 #ifdef RECOMP_IOS_LIFECYCLE
-        if (presenter->midEnabled || presentStart < presenter->skipMidpointsUntil ||
-            presenter->smoothFrames) {
-            if (presenter->lastGuestPresent) {
-                const double frameMs = (presentStart - presenter->lastGuestPresent) / 1e6;
-                presenter->smoothMaxFrameMs = std::max(presenter->smoothMaxFrameMs, frameMs);
-                presenter->smoothLateFrames += frameMs > 20.0;
-            }
+        if (presenter->midEnabled || presenter->smoothFrames) {
+            presenter->smoothMaxFrameMs = std::max(presenter->smoothMaxFrameMs, guestDuration / 1e6);
+            presenter->smoothLateFrames += guestDuration > 20000000;
+            presenter->smoothBudget += presenter->midBudgetBlocked;
             ++presenter->smoothFrames;
             if (presentStart >= presenter->nextSmoothDiagnostic) {
                 presenter->nextSmoothDiagnostic = presentStart + 1000000000;
                 if (const char *home = std::getenv("HOME")) {
                     const auto path = std::string(home) + "/Documents/DOA3-smooth-motion.log";
                     if (auto *log = std::fopen(path.c_str(), "a")) {
-                        std::fprintf(log, "t=%.3f frames=%u midpoint=%u late=%u max_frame_ms=%.2f max_acquire_ms=%.2f draws=%u blended=%u water=%d cooldown=%d\n",
-                            presentStart / 1e9, presenter->smoothFrames, presenter->smoothMidpoints,
-                            presenter->smoothLateFrames, presenter->smoothMaxFrameMs,
-                            presenter->smoothMaxAcquireMs, presenter->smoothDraws, presenter->smoothBlends,
-                            int(waterDepthWanted(presenter)), int(presentStart < presenter->skipMidpointsUntil));
+                        std::fprintf(log, "t=%.3f frames=%u native=%u midpoint=%u missed=%u late=%u "
+                            "max_frame_ms=%.2f max_acquire_ms=%.2f draws=%u blended=%u matched=%u "
+                            "water=%d water_replay=%u feedback=%u budget=%u size=%ux%u displayed_total=%s\n",
+                            presentStart / 1e9, presenter->smoothFrames, presenter->smoothNative,
+                            presenter->smoothMidpoints, presenter->smoothMissed, presenter->smoothLateFrames,
+                            presenter->smoothMaxFrameMs, presenter->smoothMaxAcquireMs,
+                            presenter->smoothDraws, presenter->smoothBlends, presenter->smoothMatched,
+                            int(waterDepthWanted(presenter)), presenter->smoothWaterReplays,
+                            presenter->smoothFeedback, presenter->smoothBudget,
+                            mainWidth(presenter), mainHeight(presenter),
+                            SDL_GetHint("DOA3_IOS_DISPLAYED_DRAWABLES") ?
+                                SDL_GetHint("DOA3_IOS_DISPLAYED_DRAWABLES") : "unavailable");
                         std::fclose(log);
                     }
                 }
-                presenter->smoothFrames = presenter->smoothMidpoints = presenter->smoothLateFrames = 0;
-                presenter->smoothDraws = presenter->smoothBlends = 0;
+                presenter->smoothFrames = presenter->smoothNative = presenter->smoothMidpoints = 0;
+                presenter->smoothMissed = presenter->smoothLateFrames = presenter->smoothBudget = 0;
+                presenter->smoothDraws = presenter->smoothBlends = presenter->smoothMatched = 0;
+                presenter->smoothWaterReplays = presenter->smoothFeedback = 0;
                 presenter->smoothMaxFrameMs = presenter->smoothMaxAcquireMs = 0;
             }
         }
 #endif
-        constexpr Uint64 slowGuestFrame = 20000000;
-        constexpr Uint64 retryDelay = 500000000;
-        if (presenter->submittedMidpoint && presenter->lastGuestPresent &&
-            presentStart - presenter->lastGuestPresent > slowGuestFrame &&
-            presentStart >= presenter->skipMidpointsUntil) {
-            presenter->skipMidpointsUntil = presentStart + retryDelay;
-        }
-        presenter->lastGuestPresent = presentStart;
-        // Include replayed midpoint draws even when drawable acquisition
-        // refuses the extra presentation. They still consume GPU time.
-        presenter->submittedMidpoint = presenter->midReady;
         SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
         SDL_GPUTexture *shown = nullptr;
-        for (int phase = presenter->midReady && !presenter->previousPose.empty() &&
-            !waterDepthWanted(presenter) && presentStart >= presenter->skipMidpointsUntil ? 0 : 1; phase <= 1; ++phase) {
+        for (int phase = presenter->midReady && presenter->midEnabled &&
+            !presenter->midBudgetBlocked ? 0 : 1; phase <= 1; ++phase) {
         SDL_GPUTexture *frame = phase == 0 ? presenter->midColor : presenter->backbuffer_resolve;
         shown = frame;
         SDL_GPUTexture *swapchain_tex = nullptr;
@@ -3765,10 +3863,12 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 #endif
         const bool acquired = acquire(cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
 #ifdef RECOMP_IOS_LIFECYCLE
-        if (presenter->midEnabled || presentStart < presenter->skipMidpointsUntil) {
+        if (presenter->midEnabled) {
             presenter->smoothMaxAcquireMs = std::max(presenter->smoothMaxAcquireMs,
                 (SDL_GetTicksNS() - acquireStart) / 1e6);
             presenter->smoothMidpoints += acquired && swapchain_tex && phase == 0;
+            presenter->smoothNative += acquired && swapchain_tex && phase == 1;
+            presenter->smoothMissed += phase == 0 && (!acquired || !swapchain_tex);
         }
 #endif
         if (phase == 0 && (!acquired || !swapchain_tex)) continue;
@@ -3811,9 +3911,8 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                 /* A picture well above the window's size blits from the mip
                    that matches it, built from a copy of what is shown. */
                 SDL_GPUTexture *source = shown;
-                const bool reducedMidpoint = phase == 0 && shown == presenter->midColor;
-                uint32_t source_w = reducedMidpoint ? presenter->midWidth : mainWidth(presenter);
-                uint32_t source_h = reducedMidpoint ? presenter->midHeight : mainHeight(presenter);
+                uint32_t source_w = mainWidth(presenter);
+                uint32_t source_h = mainHeight(presenter);
                 uint32_t mip = presentMipLevel(source_w, source_h,
                     static_cast<uint32_t>(dst_w), static_cast<uint32_t>(dst_h));
                 SDL_GPUCopyPass *mip_pass = mip != 0u && ensurePresentTexture(presenter)
@@ -3890,8 +3989,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
         const bool wantsSmooth = recomp_ios_smooth(presenter->midCapable);
         SDL_SetHint("DOA3_IOS_SMOOTH_REFRESH", wantsSmooth ? "1" : "0");
-        presenter->midEnabled = wantsSmooth && SDL_GetTicksNS() >= presenter->skipMidpointsUntil;
-        if (!presenter->midEnabled) presenter->midReady = false;
+        presenter->midEnabled = wantsSmooth;
 #endif
         if (phase == 0) {
             SDL_SubmitGPUCommandBuffer(cmdbuf);
@@ -3991,7 +4089,12 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             SDL_SubmitGPUCommandBuffer(cmdbuf);
         }
         presenter->current_command_buffer = nullptr;
-        presenter->midpointUnsafe = false;
+        presenter->midBudgetBlocked = presenter->midBudgetFrames > 0;
+        if (presenter->midBudgetFrames) --presenter->midBudgetFrames;
+        if (!presenter->midEnabled || presenter->midBudgetBlocked) {
+            presenter->midReady = presenter->midDepthReady = false;
+        }
+        presenter->midWaterDepthLive = false;
         ++presenter->present_count;
         presenter->water_depth_live = false;
 
@@ -4045,17 +4148,6 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             }
         }
 
-#ifdef RECOMP_IOS_LIFECYCLE
-        // Translucent world geometry is replayed at its original pose. Its
-        // depth can disagree with interpolated geometry. Framebuffer effects
-        // likewise sample the original frame rather than the replay.
-        if (presenter->midEnabled && !draw.target.offscreen &&
-            (draw.texture_is_backbuffer || draw.texture_is_front_buffer ||
-             (!layout.pretransformed && draw.blend.blend_enable && !draw.depth.depth_write_enable))) {
-            presenter->midpointUnsafe = true;
-            presenter->midReady = false;
-        }
-#endif
         // A target switch or a frame-buffer read flushes the active segment.
         if (presenter->segment.target_color != target_color ||
             presenter->segment.target_depth != target_depth ||
@@ -4076,9 +4168,6 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             target_color == presenter->backbuffer_color && target_depth == presenter->backbuffer_depth;
         if (water) {
             presenter->water_present = presenter->present_count;
-            // The water shader samples the real frame's pre-water color and depth.
-            // It cannot reproduce that reflection against the interpolated geometry.
-            presenter->midReady = false;
         }
         if (water_scene && (presenter->segment.water_depth_pending ||
                 presenter->water_copy_present != presenter->present_count)) {
@@ -4087,16 +4176,32 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         if (water_scene && presenter->water_copy_present != presenter->present_count) {
             presenter->water_copy_present = presenter->present_count;
             ensureBackbufferResolved(presenter);
-            if (SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(getCommandBuffer(presenter))) {
-                const SDL_GPUTextureLocation from{presenter->backbuffer_resolve, 0, 0, 0, 0};
-                const SDL_GPUTextureLocation to{presenter->water_color, 0, 0, 0, 0};
-                SDL_CopyGPUTextureToTexture(copy, &from, &to, mainWidth(presenter), mainHeight(presenter), 1, false);
-                SDL_EndGPUCopyPass(copy);
-            }
+            copySceneColor(presenter, presenter->backbuffer_resolve, presenter->water_color);
+            presenter->midWaterDepthLive = presenter->midWaterDepthLive &&
+                copySceneColor(presenter, presenter->midColor, presenter->midWaterColor);
         }
 
-        // Prepare textures
+        // Offscreen targets and the guest's preceding front buffer are shared.
+        // A live main-buffer read, however, must sample this phase's color.
         SDL_GPUTexture *texture = draw.has_texture ? prepareTexture(presenter, draw) : nullptr;
+        SDL_GPUTexture *midpoint_texture = nullptr;
+        if (texture && presenter->midReady && !draw.target.offscreen &&
+            draw.texture_is_backbuffer && !draw.texture_is_front_buffer) {
+            if (!presenter->midBackbufferCopy) {
+                const auto levels = presenter->copy_mips ? mipLevels(mainWidth(presenter), mainHeight(presenter)) : 1u;
+                presenter->midBackbufferCopy = createMidpointTarget(presenter, SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM,
+                    SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, levels);
+            }
+            if (copySceneColor(presenter, presenter->midColor, presenter->midBackbufferCopy)) {
+                midpoint_texture = presenter->midBackbufferCopy;
+                if (presenter->copy_mips) SDL_GenerateMipmapsForGPUTexture(getCommandBuffer(presenter), midpoint_texture);
+#ifdef RECOMP_IOS_LIFECYCLE
+                ++presenter->smoothFeedback;
+#endif
+            } else {
+                presenter->midReady = false;
+            }
+        }
         SDL_GPUTexture *mask_texture = nullptr;
 
         if (draw.has_alpha_mask) {
@@ -4373,7 +4478,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
         bool water_traced = false;
         if (water) {
-            float *block = constants + kHeaderUniformFloats - 12u - 88u;  // water_world ... water_sun_color
+            float *block = constants + kWaterUniformStart;  // water_world ... water_sun_color
             water_traced = recomp_d3d_water_constants(&draw, block) && water_scene;
             block[78] = 1.0f / mainWidth(presenter);
             block[79] = 1.0f / mainHeight(presenter);
@@ -4412,33 +4517,72 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
 
         QueuedDraw q{};
+        bool midpoint_water_uniforms = false;
 #ifdef RECOMP_IOS_LIFECYCLE
         if (presenter->midEnabled && is_main) {
             ++presenter->smoothDraws;
             presenter->smoothBlends += draw.blend.blend_enable;
         }
 #endif
-        if (presenter->midReady && is_main && draw.has_transform && !layout.pretransformed &&
-            !draw.program_count && !draw.blend.blend_enable) {
+        if (presenter->midEnabled && !presenter->midBudgetBlocked && is_main &&
+            draw.has_transform && !layout.pretransformed && !draw.program_count) {
             PoseSample pose;
             pose.vertices = draw.vertex_bytes; pose.texture = draw.texture.data;
             pose.count = draw.vertex_count; pose.fvf = draw.fvf; pose.first = draw.first_vertex;
+            // Hash the whole mesh, including its index topology. Reused guest
+            // addresses can contain a different particle batch on the next tick.
+            pose.geometry = SDL_murmur3_32(draw.vertex_bytes, v_size,
+                SDL_murmur3_32(idata.data() + i_offset, i_size, 0));
+            pose.pipeline = pipeline;
             std::memcpy(pose.matrix, constants, sizeof pose.matrix);
+            std::memcpy(pose.viewport, draw.viewport, sizeof pose.viewport);
+            pose.squeeze = squeeze;
+            if (water) std::memcpy(pose.waterEye, constants + kWaterUniformStart + 16, sizeof pose.waterEye);
             const auto slot = presenter->currentPose.size();
             if (slot < presenter->previousPose.size()) {
                 const auto &prev = presenter->previousPose[slot];
                 if (prev.vertices == pose.vertices && prev.texture == pose.texture && prev.count == pose.count &&
                     prev.fvf == pose.fvf && prev.first == pose.first &&
-                    std::memcmp(prev.matrix,pose.matrix,sizeof pose.matrix) != 0) {
+                    prev.pipeline == pose.pipeline && prev.geometry == pose.geometry &&
+                    prev.squeeze == pose.squeeze &&
+                    std::memcmp(prev.viewport, pose.viewport, sizeof pose.viewport) == 0) {
                     bool continuous = true;
                     for (unsigned i=0;i<64;++i)
                         continuous &= std::isfinite(prev.matrix[i]) && std::isfinite(pose.matrix[i]) &&
                             std::abs(prev.matrix[i]-pose.matrix[i]) < 0.5f*(1.f+std::abs(pose.matrix[i]));
-                    if (continuous) {
-                        q.midpoint_offset = static_cast<uint32_t>(udata.size());
-                        udata.insert(udata.end(),constants,constants+vs_uniform_size);
-                        for (unsigned i=0;i<64;++i)
-                            udata[q.midpoint_offset+i] = .5f*(prev.matrix[i]+pose.matrix[i]);
+                    const bool moves = std::memcmp(prev.matrix, pose.matrix, sizeof pose.matrix) != 0;
+                    const bool water_advances = water && std::isfinite(prev.waterEye[3]) &&
+                        std::abs(prev.waterEye[3] - pose.waterEye[3]) < 0.1f;
+                    if (continuous && presenter->midReady && (moves || water_advances)) {
+                        float midpoint[64];
+                        for (unsigned i = 0; i < 64; ++i)
+                            midpoint[i] = 0.5f * (prev.matrix[i] + pose.matrix[i]);
+                        float water_projection[32];
+                        bool water_projection_valid = true;
+                        if (water_traced && moves) {
+                            float raw_transform[16];
+                            std::memcpy(raw_transform, midpoint, sizeof raw_transform);
+                            for (unsigned i = 0; i < 16; i += 4) raw_transform[i] *= squeeze;
+                            water_projection_valid = recomp_d3d_water_view_projection(
+                                draw.water.world, raw_transform, water_projection);
+                        }
+                        if (water_projection_valid) {
+#ifdef RECOMP_IOS_LIFECYCLE
+                            ++presenter->smoothMatched;
+#endif
+                            q.midpoint_offset = static_cast<uint32_t>(udata.size());
+                            udata.insert(udata.end(), constants, constants + vs_uniform_size);
+                            float *sample = &udata[q.midpoint_offset];
+                            std::memcpy(sample, midpoint, sizeof midpoint);
+                            float *water_block = sample + kWaterUniformStart;
+                            if (water_traced && moves)
+                                std::memcpy(water_block + 28, water_projection, sizeof water_projection);
+                            if (water_advances) {
+                                for (unsigned i = 0; i < 4; ++i)
+                                    water_block[16 + i] = 0.5f * (prev.waterEye[i] + pose.waterEye[i]);
+                            }
+                            midpoint_water_uniforms = water;
+                        }
                     }
                 }
             }
@@ -4453,6 +4597,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         q.base_vertex = -static_cast<int32_t>(draw.first_vertex);
         q.texture = texture;
         q.mask_texture = mask_texture;
+        q.midpoint_texture = midpoint_texture;
         q.sampler0 = s0;
         q.sampler1 = s1;
         q.constant_color = draw.blend.constant_color;
@@ -4487,6 +4632,21 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         q.program_offset = program_offset;
         q.fs_uniform_size = fs_uniform_size;
         q.water_scene = water_traced;
+        if (water && presenter->midReady) {
+            q.midpoint_water_scene = water_traced && presenter->midWaterDepthLive;
+#ifdef RECOMP_IOS_LIFECYCLE
+            presenter->smoothWaterReplays += q.midpoint_water_scene;
+#endif
+            if (midpoint_water_uniforms) {
+                q.midpoint_fragment_offset = q.midpoint_offset;
+            } else if (water_traced && !q.midpoint_water_scene) {
+                q.midpoint_fragment_offset = static_cast<uint32_t>(udata.size());
+                udata.insert(udata.end(), constants, constants + fs_uniform_size);
+            }
+            // Recover gracefully if the optional scene texture could not be created.
+            if (q.midpoint_fragment_offset != UINT32_MAX && !q.midpoint_water_scene)
+                udata[q.midpoint_fragment_offset + kWaterUniformStart + 80] = 0.0f;
+        }
         q.water_depth_pipeline = water_depth_pipeline;
         if (water_depth_pipeline) presenter->segment.water_depth_pending = true;
 
@@ -4652,8 +4812,7 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
     if (p->dummy_texture) SDL_ReleaseGPUTexture(p->device, p->dummy_texture);
     if (p->water_color) SDL_ReleaseGPUTexture(p->device, p->water_color);
     if (p->water_depth) SDL_ReleaseGPUTexture(p->device, p->water_depth);
-    if (p->midColor) SDL_ReleaseGPUTexture(p->device,p->midColor);
-    if (p->midDepth) SDL_ReleaseGPUTexture(p->device,p->midDepth);
+    releaseMidpointTargets(p);
     if (p->backbuffer_color) SDL_ReleaseGPUTexture(p->device, p->backbuffer_color);
     if (p->backbuffer_depth) SDL_ReleaseGPUTexture(p->device, p->backbuffer_depth);
 #ifdef RECOMP_IOS_LIFECYCLE

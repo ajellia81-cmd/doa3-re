@@ -36,7 +36,7 @@ jobs:
         if: steps.input.outputs.ready == 'true'
         run: |
           python3 -m venv "$RUNNER_TEMP/doa3-venv"
-          "$RUNNER_TEMP/doa3-venv/bin/pip" install capstone==5.0.7
+          "$RUNNER_TEMP/doa3-venv/bin/pip" install capstone==5.0.7 Pillow==12.0.0
           "$RUNNER_TEMP/doa3-venv/bin/python" - <<'PY'
           import gzip
           import os
@@ -171,8 +171,8 @@ jobs:
               "info": {"version": 1, "author": "xcode"},
           }))
           PY
-          sips -z 1024 1024 "$icon_work/original.png" \
-            --out "$icon_work/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          "$RUNNER_TEMP/doa3-venv/bin/python" tools/ios_launcher_icon.py "$icon_work/original.png" \
+            "$icon_work/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
           xcrun actool "$icon_work/Assets.xcassets" --compile "$app" \
             --platform iphoneos --minimum-deployment-target 17.0 --target-device iphone \
             --app-icon AppIcon --output-partial-info-plist "$icon_work/icon-info.plist"

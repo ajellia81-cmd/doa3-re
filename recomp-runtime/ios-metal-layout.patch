@@ -1,6 +1,79 @@
+diff --git a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
+index a057eab..4b4f3e5 100644
+--- a/src/gpu/metal/SDL_gpu_metal.m
++++ b/src/gpu/metal/SDL_gpu_metal.m
+@@ -3858,6 +3858,22 @@ static bool METAL_WaitForSwapchain(
+     }
+ }
+
++#if defined(SDL_PLATFORM_IOS)
++static SDL_AtomicInt DOA3_DisplayedDrawables;
++static Uint64 DOA3_NextDisplaySample;
++
++static void DOA3_PublishDisplayCount(void)
++{
++    Uint64 now = SDL_GetTicksNS();
++    if (now >= DOA3_NextDisplaySample) {
++        char total[32];
++        SDL_snprintf(total, sizeof(total), "%d", SDL_GetAtomicInt(&DOA3_DisplayedDrawables));
++        SDL_SetHint("DOA3_IOS_DISPLAYED_DRAWABLES", total);
++        DOA3_NextDisplaySample = now + SDL_NS_PER_SECOND;
++    }
++}
++#endif
++
+ static bool METAL_INTERNAL_AcquireSwapchainTexture(
+     bool block,
+     SDL_GPUCommandBuffer *commandBuffer,
+@@ -3924,7 +3940,23 @@ static bool METAL_INTERNAL_AcquireSwapchainTexture(
+         }
+
+         // Get the drawable and its underlying texture
++#if defined(SDL_PLATFORM_IOS)
++        if (SDL_GetHintBoolean("DOA3_IOS_SMOOTH_REFRESH", false)) {
++            DOA3_PublishDisplayCount();
++        }
++        id view = windowData->layer.delegate;
++        SEL sync = NSSelectorFromString(@"syncFullscreenDrawable");
++        if ([view respondsToSelector:sync]) {
++            IMP impl = [view methodForSelector:sync];
++            ((void (*)(id, SEL))impl)(view, sync);
++        }
++#endif
+         windowData->drawable = [windowData->layer nextDrawable];
++        if (!windowData->drawable) return true;
++        windowData->textureContainer.header.info.width = (Uint32)windowData->drawable.texture.width;
++        windowData->textureContainer.header.info.height = (Uint32)windowData->drawable.texture.height;
++        if (swapchainTextureWidth) *swapchainTextureWidth = windowData->textureContainer.header.info.width;
++        if (swapchainTextureHeight) *swapchainTextureHeight = windowData->textureContainer.header.info.height;
+         windowData->texture.handle = [windowData->drawable texture];
+
+         // Set up presentation
+@@ -4074,7 +4106,17 @@ static bool METAL_Submit(
+         // Enqueue present requests, if applicable
+         for (Uint32 i = 0; i < metalCommandBuffer->windowDataCount; i += 1) {
+             MetalWindowData *windowData = metalCommandBuffer->windowDatas[i];
+-            [metalCommandBuffer->handle presentDrawable:windowData->drawable];
++#if defined(SDL_PLATFORM_IOS)
++            if (SDL_GetHintBoolean("DOA3_IOS_SMOOTH_REFRESH", false)) {
++                [windowData->drawable addPresentedHandler:^(id<MTLDrawable> drawable) {
++                    if (drawable.presentedTime > 0) SDL_AddAtomicInt(&DOA3_DisplayedDrawables, 1);
++                }];
++                [metalCommandBuffer->handle presentDrawable:windowData->drawable afterMinimumDuration:1.0 / 120.0];
++            } else
++#endif
++            {
++                [metalCommandBuffer->handle presentDrawable:windowData->drawable];
++            }
+             windowData->drawable = nil;
+
+             windowData->inFlightFences[windowData->frameCounter] = (SDL_GPUFence *)metalCommandBuffer->fence;
+diff --git a/src/video/uikit/SDL_uikitmetalview.m b/src/video/uikit/SDL_uikitmetalview.m
+index da0a8ed..9ffc995 100644
 --- a/src/video/uikit/SDL_uikitmetalview.m
 +++ b/src/video/uikit/SDL_uikitmetalview.m
-@@ -36,5 +36,10 @@
+@@ -35,6 +35,11 @@
+
  #import "SDL_uikitwindow.h"
  #import "SDL_uikitmetalview.h"
 +#include <SDL3/SDL_hints.h>
@@ -8,15 +81,13 @@
 +@interface SDL_uikitmetalview ()
 +@property(nonatomic, strong) CADisplayLink *doaRefreshLink;
 +@end
- 
+
  @implementation SDL_uikitmetalview
- 
-@@ -54,6 +59,47 @@
-     }
- 
+
+@@ -56,6 +61,47 @@
      return self;
-+}
-+
+ }
+
 +// Keep ProMotion at the cadence requested by the renderer while visible.
 +- (void)doaRefreshTick:(CADisplayLink *)link
 +{
@@ -56,29 +127,8 @@
 +        self.layer.contentsScale = window.screen.nativeScale;
 +    [self updateDoaRefreshRate];
 +    [self updateDrawableSize];
- }
- 
++}
++
  // Set the size of the metal drawables when the view is resized.
---- a/src/gpu/metal/SDL_gpu_metal.m
-+++ b/src/gpu/metal/SDL_gpu_metal.m
-@@ -3924,7 +3924,20 @@
-         }
- 
-         // Get the drawable and its underlying texture
-+#if defined(SDL_PLATFORM_IOS)
-+        id view = windowData->layer.delegate;
-+        SEL sync = NSSelectorFromString(@"syncFullscreenDrawable");
-+        if ([view respondsToSelector:sync]) {
-+            IMP impl = [view methodForSelector:sync];
-+            ((void (*)(id, SEL))impl)(view, sync);
-+        }
-+#endif
-         windowData->drawable = [windowData->layer nextDrawable];
-+        if (!windowData->drawable) return true;
-+        windowData->textureContainer.header.info.width = (Uint32)windowData->drawable.texture.width;
-+        windowData->textureContainer.header.info.height = (Uint32)windowData->drawable.texture.height;
-+        if (swapchainTextureWidth) *swapchainTextureWidth = windowData->textureContainer.header.info.width;
-+        if (swapchainTextureHeight) *swapchainTextureHeight = windowData->textureContainer.header.info.height;
-         windowData->texture.handle = [windowData->drawable texture];
- 
-         // Set up presentation
+ - (void)layoutSubviews
+ {
