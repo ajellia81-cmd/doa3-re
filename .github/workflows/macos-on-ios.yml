@@ -14,7 +14,7 @@ jobs:
     timeout-minutes: 90
     steps:
       - id: input
-        name: Read the private Japan 3.1 input
+        name: Read the private Japan 3.1 input and approved icon
         env:
           GH_TOKEN: ${{ secrets.DOA3_PRIVATE_RELEASE_TOKEN }}
         run: |
@@ -26,6 +26,11 @@ jobs:
             --pattern 'Default.xbe' --dir "$RUNNER_TEMP/doa3-input"
           echo '469cb086048020d04fbc45b05fd5c470b479f06013d77d736c0ea11df5de85df  Default.xbe' \
             | (cd "$RUNNER_TEMP/doa3-input" && shasum -a 256 -c -)
+          gh api -H 'Accept: application/vnd.github.raw+json' \
+            'repos/ajellia81-cmd/doa3-ios-private/contents/assets/doa3-ios-app-icon.png?ref=bca27fe10d4301484777bd1828e560e8a1998866' \
+            > "$RUNNER_TEMP/doa3-input/approved-icon.png"
+          echo '6c6d78c322fa5cb1c8738a921878c43cbfe51a788f290bb23e0782733a2d1025  approved-icon.png' \
+            | (cd "$RUNNER_TEMP/doa3-input" && shasum -a 256 -c -)
           echo 'ready=true' >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         if: steps.input.outputs.ready == 'true'
@@ -36,7 +41,7 @@ jobs:
         if: steps.input.outputs.ready == 'true'
         run: |
           python3 -m venv "$RUNNER_TEMP/doa3-venv"
-          "$RUNNER_TEMP/doa3-venv/bin/pip" install capstone==5.0.7 Pillow==12.0.0
+          "$RUNNER_TEMP/doa3-venv/bin/pip" install capstone==5.0.7
           "$RUNNER_TEMP/doa3-venv/bin/python" - <<'PY'
           import gzip
           import os
@@ -160,25 +165,12 @@ jobs:
           codesign --force --sign - "$target"
           icon_work="$RUNNER_TEMP/doa3-icon"
           mkdir -p "$icon_work/Assets.xcassets/AppIcon.appiconset"
-          curl --fail --location --silent --show-error \
-            https://github.com/NoRain211/doa3-re/releases/download/v0.8.1/DOA3-0.8.1-macOS.tar.gz \
-            -o "$icon_work/upstream.tar.gz"
-          echo "e45eef205bd9956b664fe2f324d1f01fdc40cdb6c09464e504d5fc8c1d72e3cd  $icon_work/upstream.tar.gz" \
-            | shasum -a 256 -c -
           python3 - "$icon_work" <<'PY'
           import json
           from pathlib import Path
           import sys
-          import tarfile
 
           work = Path(sys.argv[1])
-          with tarfile.open(work / "upstream.tar.gz") as archive:
-              icons = [m for m in archive.getmembers()
-                       if m.isfile() and m.name.endswith("/private/launcher-icon.png")]
-              if len(icons) != 1:
-                  raise SystemExit("Expected one original launcher icon in the upstream release.")
-              with archive.extractfile(icons[0]) as icon:
-                  (work / "original.png").write_bytes(icon.read())
           catalog = work / "Assets.xcassets"
           (catalog / "Contents.json").write_text(json.dumps({"info": {"version": 1, "author": "xcode"}}))
           (catalog / "AppIcon.appiconset" / "Contents.json").write_text(json.dumps({
@@ -186,8 +178,8 @@ jobs:
               "info": {"version": 1, "author": "xcode"},
           }))
           PY
-          "$RUNNER_TEMP/doa3-venv/bin/python" tools/ios_launcher_icon.py "$icon_work/original.png" \
-            "$icon_work/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
+          sips -z 1024 1024 "$RUNNER_TEMP/doa3-input/approved-icon.png" \
+            --out "$icon_work/Assets.xcassets/AppIcon.appiconset/AppIcon.png"
           xcrun actool "$icon_work/Assets.xcassets" --compile "$app" \
             --platform iphoneos --minimum-deployment-target 17.0 --target-device iphone \
             --app-icon AppIcon --output-partial-info-plist "$icon_work/icon-info.plist"
