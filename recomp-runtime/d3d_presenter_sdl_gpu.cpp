@@ -469,7 +469,7 @@ struct RecompD3dPresenter {
     unsigned smoothLateFrames = 0, smoothFrames = 0;
     double smoothMaxFrameMs = 0, smoothMaxAcquireMs = 0;
 #endif
-    unsigned lateSmoothFrames = 0;
+    bool midpointUnsafe = false;
     bool guideClockPaused = false;
 #ifdef RECOMP_IOS_LIFECYCLE
     SDL_GPUTransferBuffer *buttonStrip = nullptr;
@@ -3627,7 +3627,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
 
         SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &color_info, 1, use_depth ? &depth_info : nullptr);
         if (pass) SDL_EndGPURenderPass(pass);
-        if (is_main && presenter->midEnabled && !waterDepthWanted(presenter)) {
+        if (is_main && presenter->midEnabled && !presenter->midpointUnsafe && !waterDepthWanted(presenter)) {
             const uint32_t midWidth = std::max(1u,color_w / 2);
             const uint32_t midHeight = std::max(1u,color_h / 2);
             if (!presenter->midColor || presenter->midWidth != midWidth || presenter->midHeight != midHeight) {
@@ -3744,12 +3744,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         if (presenter->submittedMidpoint && presenter->lastGuestPresent &&
             presentStart - presenter->lastGuestPresent > slowGuestFrame &&
             presentStart >= presenter->skipMidpointsUntil) {
-            if (++presenter->lateSmoothFrames >= 2) {
-                presenter->skipMidpointsUntil = presentStart + retryDelay;
-                presenter->lateSmoothFrames = 0;
-            }
-        } else {
-            presenter->lateSmoothFrames = 0;
+            presenter->skipMidpointsUntil = presentStart + retryDelay;
         }
         presenter->lastGuestPresent = presentStart;
         // Include replayed midpoint draws even when drawable acquisition
@@ -3761,21 +3756,6 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             !waterDepthWanted(presenter) && presentStart >= presenter->skipMidpointsUntil ? 0 : 1; phase <= 1; ++phase) {
         SDL_GPUTexture *frame = phase == 0 ? presenter->midColor : presenter->backbuffer_resolve;
         shown = frame;
-        if (presenter->gamma_enabled) {
-            SDL_GPUColorTargetInfo gamma_target{};
-            gamma_target.texture = presenter->gamma_target;
-            gamma_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
-            gamma_target.store_op = SDL_GPU_STOREOP_STORE;
-            if (SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &gamma_target, 1, nullptr)) {
-                SDL_BindGPUGraphicsPipeline(pass, presenter->gamma_pipeline);
-                const SDL_GPUTextureSamplerBinding pixels{frame, presenter->point_sampler};
-                SDL_BindGPUFragmentSamplers(pass, 0, &pixels, 1);
-                SDL_PushGPUFragmentUniformData(cmdbuf, 0, presenter->gamma_ramp, sizeof presenter->gamma_ramp);
-                SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-                SDL_EndGPURenderPass(pass);
-                shown = presenter->gamma_target;
-            }
-        }
         SDL_GPUTexture *swapchain_tex = nullptr;
         Uint32 swap_w = 0, swap_h = 0;
         const auto acquire = phase == 0 ? SDL_AcquireGPUSwapchainTexture :
@@ -3791,6 +3771,22 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             presenter->smoothMidpoints += acquired && swapchain_tex && phase == 0;
         }
 #endif
+        if (phase == 0 && (!acquired || !swapchain_tex)) continue;
+        if (presenter->gamma_enabled) {
+            SDL_GPUColorTargetInfo gamma_target{};
+            gamma_target.texture = presenter->gamma_target;
+            gamma_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+            gamma_target.store_op = SDL_GPU_STOREOP_STORE;
+            if (SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &gamma_target, 1, nullptr)) {
+                SDL_BindGPUGraphicsPipeline(pass, presenter->gamma_pipeline);
+                const SDL_GPUTextureSamplerBinding pixels{frame, presenter->point_sampler};
+                SDL_BindGPUFragmentSamplers(pass, 0, &pixels, 1);
+                SDL_PushGPUFragmentUniformData(cmdbuf, 0, presenter->gamma_ramp, sizeof presenter->gamma_ramp);
+                SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+                SDL_EndGPURenderPass(pass);
+                shown = presenter->gamma_target;
+            }
+        }
         if (acquired) {
             if (swapchain_tex && swap_w > 0 && swap_h > 0) {
                 SDL_GPUBlitInfo blit{};
@@ -3995,6 +3991,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             SDL_SubmitGPUCommandBuffer(cmdbuf);
         }
         presenter->current_command_buffer = nullptr;
+        presenter->midpointUnsafe = false;
         ++presenter->present_count;
         presenter->water_depth_live = false;
 
@@ -4048,6 +4045,17 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             }
         }
 
+#ifdef RECOMP_IOS_LIFECYCLE
+        // Translucent world geometry is replayed at its original pose. Its
+        // depth can disagree with interpolated geometry. Framebuffer effects
+        // likewise sample the original frame rather than the replay.
+        if (presenter->midEnabled && !draw.target.offscreen &&
+            (draw.texture_is_backbuffer || draw.texture_is_front_buffer ||
+             (!layout.pretransformed && draw.blend.blend_enable && !draw.depth.depth_write_enable))) {
+            presenter->midpointUnsafe = true;
+            presenter->midReady = false;
+        }
+#endif
         // A target switch or a frame-buffer read flushes the active segment.
         if (presenter->segment.target_color != target_color ||
             presenter->segment.target_depth != target_depth ||
