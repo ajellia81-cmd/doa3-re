@@ -39,7 +39,7 @@ float2 block_motion(texture2d<float> from, texture2d<float> to, sampler pixels,
     float2 best = float2(0);
     // Coarse-to-fine search in quarter-resolution pixels. Prefer the smallest
     // displacement where a flat or repetitive region has several matches.
-    for (int step = 4; step >= 1; step /= 2) {
+    for (int step = 8; step >= 1; step /= 2) {
         float2 center = best;
         for (int y = -1; y <= 1; ++y) {
             for (int x = -1; x <= 1; ++x) {
@@ -71,26 +71,85 @@ fragment float4 smooth_motion(SmoothOut in [[stage_in]],
                   block_motion(current, previous, pixels, in.uv, texel));
 }
 
+bool inside_frame(float2 uv) {
+    return all(uv >= 0.0f) && all(uv <= 1.0f);
+}
+
+struct MotionCandidate {
+    float2 displacement;
+    float cost;
+    float confidence;
+};
+
+MotionCandidate evaluate_motion(float2 uv, float2 displacement, float2 texel,
+    texture2d<float> previous, texture2d<float> current, texture2d<float> flow,
+    sampler pixels, sampler vectors) {
+    float2 earlier = uv - 0.5f * displacement * texel;
+    float2 later = uv + 0.5f * displacement * texel;
+    if (!inside_frame(earlier) || !inside_frame(later)) return {float2(0.0f), 1e6f, 0.0f};
+
+    float2 forward = flow.sample(vectors, earlier, level(0.0)).xy;
+    float2 backward = flow.sample(vectors, later, level(0.0)).zw;
+    float disagreement = max(length(forward - displacement), length(backward + displacement));
+    float residual = 0.0f;
+    for (int i = 0; i < 5; ++i) {
+        float2 offset = patch_offsets[i] * texel;
+        residual += color_error(previous.sample(pixels, earlier + offset, level(0.0)).rgb,
+                                current.sample(pixels, later + offset, level(0.0)).rgb);
+    }
+    residual *= 0.2f;
+
+    // Score evidence at the two endpoints reached by the proposed motion.
+    // Camera cuts and occlusions with no matching patch keep the current image.
+    float tolerance = min(5.0f, 1.8f + 0.20f * length(displacement));
+    float confidence = (1.0f - smoothstep(0.5f, tolerance, disagreement)) *
+                       (1.0f - smoothstep(0.04f, 0.16f, residual));
+    return {displacement, residual + 0.015f * disagreement + 0.03f * (1.0f - confidence), confidence};
+}
+
+fragment float4 smooth_align_midpoint(SmoothOut in [[stage_in]],
+                                       texture2d<float> previous [[texture(0)]],
+                                       texture2d<float> current [[texture(1)]],
+                                       texture2d<float> flow [[texture(2)]],
+                                       sampler pixels [[sampler(0)]], sampler vectors [[sampler(2)]]) {
+    float2 texel = 1.0f / float2(current.get_width(), current.get_height());
+    float4 center = flow.sample(vectors, in.uv, level(0.0));
+    // The two flow fields are attached to different source frames. Follow
+    // each field back to its source before judging forward/reverse agreement.
+    float2 a = in.uv - 0.5f * center.xy * texel;
+    float2 b = in.uv - 0.5f * center.zw * texel;
+    float2 fromA = flow.sample(vectors, a, level(0.0)).xy;
+    float2 fromB = -flow.sample(vectors, b, level(0.0)).zw;
+    MotionCandidate forward = evaluate_motion(in.uv, fromA, texel, previous, current, flow, pixels, vectors);
+    if (all(fromA == fromB)) return float4(forward.displacement, forward.confidence, 0.0f);
+    MotionCandidate backward = evaluate_motion(in.uv, fromB, texel, previous, current, flow, pixels, vectors);
+    MotionCandidate chosen = forward.cost <= backward.cost ? forward : backward;
+    return float4(chosen.displacement, chosen.confidence, 0.0f);
+}
+
 struct SmoothParams { float2 texel; float2 padding; };
 
 float4 smooth_pixel(float2 uv, texture2d<float> previous, texture2d<float> current,
                     texture2d<float> motion, sampler pixels, sampler vectors,
                     constant SmoothParams &p) {
     float4 base = current.sample(pixels, uv, level(0.0));
-    float4 flow = motion.sample(vectors, uv, level(0.0));
-    float2 a = uv - 0.5 * flow.xy * p.texel;
-    float2 b = uv - 0.5 * flow.zw * p.texel;
-    if (any(a < 0.0) || any(a > 1.0) || any(b < 0.0) || any(b > 1.0)) return base;
+    float3 track = motion.sample(vectors, uv, level(0.0)).xyz;
+    if (track.z <= 0.01f) return base;
+    float2 offset = 0.5f * track.xy * p.texel;
+    if (!inside_frame(uv - offset) || !inside_frame(uv + offset)) return base;
 
-    float3 earlier = previous.sample(pixels, a, level(0.0)).rgb;
-    float3 later = all(flow.zw == 0.0f) ? base.rgb : current.sample(pixels, b, level(0.0)).rgb;
-    float error = color_error(earlier, later);
-    // Blend toward the current source at occlusions, cuts and translucent
-    // details that cannot be matched. Soft weights avoid toggle flicker at
-    // the boundary between valid and unreliable estimates.
-    float agreement = 1.0 - smoothstep(0.6, 2.25, length(flow.xy + flow.zw));
-    float confidence = agreement * (1.0 - smoothstep(0.04, 0.15, error));
-    return float4(mix(base.rgb, (earlier + later) * 0.5, confidence), base.a);
+    float3 earlier = previous.sample(pixels, uv - offset, level(0.0)).rgb;
+    float3 later = all(offset == 0.0f) ? base.rgb : current.sample(pixels, uv + offset, level(0.0)).rgb;
+    float residual = color_error(earlier, later);
+
+    // Both samples have already been moved to the middle timestamp. Where
+    // the earlier sample is covered, prefer the moved current sample instead
+    // of pulling a well-tracked detail back to its full-frame position.
+    float useEarlier = 0.5f * (1.0f - smoothstep(0.04f, 0.15f, residual));
+    float strength = smoothstep(0.18f, 0.80f, track.z);
+    // Reject a large per-pixel change at a weakly matched silhouette.
+    strength *= 1.0f - (1.0f - track.z) * smoothstep(0.14f, 0.30f, residual);
+    return float4(mix(base.rgb, mix(later, earlier, useEarlier), strength), base.a);
 }
 
 fragment float4 smooth_blend(SmoothOut in [[stage_in]],
@@ -120,7 +179,7 @@ constexpr uint32_t kSmoothBlock = 24u;
 
 void releaseSmoothTextures(RecompD3dPresenter *p)
 {
-    for (auto **texture : {&p->smoothHistory, &p->smoothOutput, &p->smoothLow[0], &p->smoothLow[1], &p->smoothFlow}) {
+    for (auto **texture : {&p->smoothHistory, &p->smoothOutput, &p->smoothLow[0], &p->smoothLow[1], &p->smoothFlow, &p->smoothAlignedFlow}) {
         if (*texture) SDL_ReleaseGPUTexture(p->device, *texture);
         *texture = nullptr;
     }
@@ -168,11 +227,12 @@ bool prepareSmoothMotion(RecompD3dPresenter *p)
         auto *vs = SDL_CreateGPUShader(p->device, &vertex);
         if (!vs) return false;
         p->smoothMotionPipeline = createSmoothPipeline(p, vs, "smooth_motion", flowFormat, 2u, 0u);
+        p->smoothAlignPipeline = createSmoothPipeline(p, vs, "smooth_align_midpoint", flowFormat, 3u, 0u);
         p->smoothBlendPipeline = createSmoothPipeline(p, vs, "smooth_blend", imageFormat, 3u, 1u);
         p->smoothGammaPipeline = createSmoothPipeline(p, vs, "smooth_blend_gamma", imageFormat, 3u, 2u);
         SDL_ReleaseGPUShader(p->device, vs);
     }
-    if (!p->smoothMotionPipeline || !p->smoothBlendPipeline) return false;
+    if (!p->smoothMotionPipeline || !p->smoothAlignPipeline || !p->smoothBlendPipeline) return false;
     if (p->smoothHistory) return true;
 
     const uint32_t w = mainWidth(p), h = mainHeight(p);
@@ -192,9 +252,12 @@ bool prepareSmoothMotion(RecompD3dPresenter *p)
                                   (h + kSmoothDownsample - 1) / kSmoothDownsample, imageFormat);
     p->smoothLow[1] = makeTexture((w + kSmoothDownsample - 1) / kSmoothDownsample,
                                   (h + kSmoothDownsample - 1) / kSmoothDownsample, imageFormat);
-    p->smoothFlow = makeTexture((w + kSmoothBlock - 1) / kSmoothBlock,
-                                (h + kSmoothBlock - 1) / kSmoothBlock, flowFormat);
-    if (p->smoothHistory && p->smoothOutput && p->smoothLow[0] && p->smoothLow[1] && p->smoothFlow) return true;
+    const uint32_t flowW = (w + kSmoothBlock - 1) / kSmoothBlock;
+    const uint32_t flowH = (h + kSmoothBlock - 1) / kSmoothBlock;
+    p->smoothFlow = makeTexture(flowW, flowH, flowFormat);
+    p->smoothAlignedFlow = makeTexture(flowW, flowH, flowFormat);
+    if (p->smoothHistory && p->smoothOutput && p->smoothLow[0] && p->smoothLow[1] &&
+        p->smoothFlow && p->smoothAlignedFlow) return true;
     releaseSmoothTextures(p);
     return false;
 }
@@ -242,11 +305,14 @@ SDL_GPUTexture *makeSmoothFrame(RecompD3dPresenter *p, SDL_GPUCommandBuffer *com
     SDL_GPUTexture *result = current;
     if (drawableAvailable && interpolate && p->smoothHistoryValid && p->smoothFrontend == frontend) {
         const SDL_GPUTextureSamplerBinding endpoints[] = {
-            {p->smoothLow[slot ^ 1u], p->filter_sampler}, {p->smoothLow[slot], p->filter_sampler}
+            {p->smoothLow[slot ^ 1u], p->filter_sampler}, {p->smoothLow[slot], p->filter_sampler},
+            {p->smoothFlow, p->filter_sampler}
         };
-        if (drawSmoothPass(commands, p->smoothFlow, p->smoothMotionPipeline, endpoints, 2u)) {
+        if (drawSmoothPass(commands, p->smoothFlow, p->smoothMotionPipeline, endpoints, 2u) &&
+            drawSmoothPass(commands, p->smoothAlignedFlow, p->smoothAlignPipeline, endpoints, 3u)) {
             const SDL_GPUTextureSamplerBinding sources[] = {
-                {p->smoothHistory, p->filter_sampler}, {current, p->filter_sampler}, {p->smoothFlow, p->filter_sampler}
+                {p->smoothHistory, p->filter_sampler}, {current, p->filter_sampler},
+                {p->smoothAlignedFlow, p->filter_sampler}
             };
             const float params[] = {1.0f / lowW, 1.0f / lowH, 0.0f, 0.0f};
             const bool direct = directTarget && (!p->gamma_enabled || p->smoothGammaPipeline);

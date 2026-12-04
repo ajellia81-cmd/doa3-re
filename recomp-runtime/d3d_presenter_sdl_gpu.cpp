@@ -460,9 +460,9 @@ struct RecompD3dPresenter {
     bool midCapable = false, midEnabled = false;
 #ifdef RECOMP_IOS_LIFECYCLE
     SDL_GPUTexture *smoothHistory = nullptr, *smoothOutput = nullptr;
-    SDL_GPUTexture *smoothLow[2]{}, *smoothFlow = nullptr;
+    SDL_GPUTexture *smoothLow[2]{}, *smoothFlow = nullptr, *smoothAlignedFlow = nullptr;
     SDL_GPUGraphicsPipeline *smoothMotionPipeline = nullptr, *smoothBlendPipeline = nullptr;
-    SDL_GPUGraphicsPipeline *smoothGammaPipeline = nullptr;
+    SDL_GPUGraphicsPipeline *smoothGammaPipeline = nullptr, *smoothAlignPipeline = nullptr;
     unsigned smoothLowIndex = 0;
     bool smoothHistoryValid = false, smoothFrontend = false;
     Uint64 nextSmoothDiagnostic = 0;
@@ -3702,7 +3702,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                     if (auto *log = std::fopen(path.c_str(), "a")) {
                         const char *displayed = SDL_GetHint("DOA3_IOS_DISPLAYED_DRAWABLES");
                         const char *metalMisses = SDL_GetHint("DOA3_IOS_DRAWABLE_MISSES");
-                        std::fprintf(log, "t=%.3f method=composition-direct frames=%u native=%u midpoint=%u repeat=%u direct=%u "
+                        std::fprintf(log, "t=%.3f method=composition-aligned frames=%u native=%u midpoint=%u repeat=%u direct=%u "
                             "missed=%u late=%u max_frame_ms=%.2f max_mid_acquire_ms=%.2f "
                             "max_native_acquire_ms=%.2f water=%d size=%ux%u displayed_total=%s "
                             "metal_misses=%s\n",
@@ -4597,6 +4597,7 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
 #ifdef RECOMP_IOS_LIFECYCLE
     releaseSmoothTextures(p);
     if (p->smoothMotionPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothMotionPipeline);
+    if (p->smoothAlignPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothAlignPipeline);
     if (p->smoothBlendPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothBlendPipeline);
     if (p->smoothGammaPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothGammaPipeline);
 #endif
