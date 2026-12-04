@@ -15,7 +15,7 @@
 #include <objc/runtime.h>
 
 extern "C" void recomp_audio_output_set_suspended(bool suspended);
-extern "C" void recomp_xapi_set_guide_paused(bool paused);
+extern "C" void recomp_xapi_set_ios_paused(bool paused);
 extern "C" bool recomp_ios_frontend_frame(void);
 #endif
 
@@ -647,6 +647,20 @@ uint32_t virtualKey(SDL_Scancode code)
 }
 
 #ifdef RECOMP_IOS_LIFECYCLE
+void syncIosPause(RecompD3dPresenter *presenter)
+{
+    const bool paused = presenter->suspended || presenter->guideClockPaused;
+    // The iOS DirectSound streaming cursors use guest time. Pausing SDL alone
+    // would let a background interval expire or advance pending music.
+    if (paused) {
+        recomp_xapi_set_ios_paused(true);
+        recomp_audio_output_set_suspended(true);
+    } else {
+        recomp_audio_output_set_suspended(false);
+        recomp_xapi_set_ios_paused(false);
+    }
+}
+
 void setSuspended(RecompD3dPresenter *presenter, bool suspended)
 {
     if (presenter->suspended == suspended) return;
@@ -655,7 +669,7 @@ void setSuspended(RecompD3dPresenter *presenter, bool suspended)
         recomp_input_keyboard_reset();
         recomp_ios_touch_reset();
     }
-    recomp_audio_output_set_suspended(suspended || recomp_ios_guide_open());
+    syncIosPause(presenter);
 }
 
 void syncUIKitActivity(RecompD3dPresenter *presenter)
@@ -2680,6 +2694,12 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
 
     // Rasterizer state
     pinfo.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
+#ifdef RECOMP_IOS_LIFECYCLE
+    // Match the D3D11 presenter. Leaving this zero-initialized selects
+    // Metal depth clamp and can keep out-of-frustum background geometry
+    // at the near or far plane when the camera moves.
+    pinfo.rasterizer_state.enable_depth_clip = true;
+#endif
     if (draw.cull_mode == RECOMP_D3D_CULL_NONE) {
         pinfo.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
         pinfo.rasterizer_state.front_face = SDL_GPU_FRONTFACE_CLOCKWISE;
@@ -3856,9 +3876,8 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             smooth = false;
             presenter->smoothHistoryValid = false;
             if (!presenter->guideClockPaused) {
-                recomp_xapi_set_guide_paused(true);
-                recomp_audio_output_set_suspended(true);
                 presenter->guideClockPaused = true;
+                syncIosPause(presenter);
             }
             SDL_SubmitGPUCommandBuffer(cmdbuf);
             presenter->current_command_buffer = nullptr;
@@ -3867,13 +3886,13 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
                 pumpEvents(presenter);
             } while (presenter->suspended && !presenter->close_requested);
             if (presenter->close_requested) {
-                recomp_xapi_set_guide_paused(false);
+                presenter->guideClockPaused = false;
+                syncIosPause(presenter);
                 return RECOMP_D3D_PRESENTER_CLOSED;
             }
             if (!recomp_ios_guide_open()) {
-                recomp_audio_output_set_suspended(false);
-                recomp_xapi_set_guide_paused(false);
                 presenter->guideClockPaused = false;
+                syncIosPause(presenter);
             }
             cmdbuf = getCommandBuffer(presenter);
             phase = 0;
