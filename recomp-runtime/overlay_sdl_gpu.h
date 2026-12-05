@@ -6,12 +6,8 @@
 #include "overlay_text.h"
 
 #ifdef RECOMP_IOS_LIFECYCLE
-bool recomp_ios_wants_icons();
-void recomp_ios_read_button_strip(const uint8_t *bgra, unsigned width, unsigned height,
-    unsigned stride, unsigned top, unsigned frameHeight);
 #include <SDL3/SDL_events.h>
-bool recomp_ios_smooth(bool supported);
-bool recomp_ios_guide_open();
+
 void recomp_ios_touch_refresh(void);
 void recomp_ios_touch_reset(void);
 void recomp_ios_touch_event(const SDL_Event &event);

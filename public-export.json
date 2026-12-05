@@ -60,6 +60,7 @@
     "tools/launcher-background.png",
     "tools/package_test.py",
     "tools/ios_launcher_icon.py",
+    "tools/ios_trigger_free.py",
     "tools/play.ps1",
     "tools/launcher_macos.swift",
     "tools/build_linux_launcher.sh",

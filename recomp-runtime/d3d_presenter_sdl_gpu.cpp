@@ -457,28 +457,6 @@ struct RecompD3dPresenter {
     SDL_Window *window = nullptr;
     SDL_GPUDevice *device = nullptr;
     SDL_GPUTexture *backbuffer_color = nullptr;
-    bool midCapable = false, midEnabled = false;
-#ifdef RECOMP_IOS_LIFECYCLE
-    SDL_GPUTexture *smoothHistory = nullptr, *smoothOutput = nullptr;
-    SDL_GPUTexture *smoothLow[2]{}, *smoothFlow = nullptr, *smoothAlignedFlow = nullptr;
-    SDL_GPUGraphicsPipeline *smoothMotionPipeline = nullptr, *smoothBlendPipeline = nullptr;
-    SDL_GPUGraphicsPipeline *smoothGammaPipeline = nullptr, *smoothAlignPipeline = nullptr;
-    unsigned smoothLowIndex = 0;
-    bool smoothHistoryValid = false, smoothFrontend = false;
-    Uint64 nextSmoothDiagnostic = 0;
-    Uint64 lastGuestPresent = 0;
-    unsigned smoothFrames = 0, smoothNative = 0, smoothMidpoints = 0, smoothRepeats = 0;
-    unsigned smoothMissed = 0, smoothLateFrames = 0, smoothDirect = 0;
-    double smoothMaxFrameMs = 0, smoothMaxMidpointAcquireMs = 0, smoothMaxNativeAcquireMs = 0;
-#endif
-    bool guideClockPaused = false;
-#ifdef RECOMP_IOS_LIFECYCLE
-    SDL_GPUTransferBuffer *buttonStrip = nullptr;
-    SDL_GPUFence *buttonStripFence = nullptr;
-    Uint64 nextButtonStrip = 0;
-    unsigned buttonStripWidth = 0, buttonStripHeight = 0, buttonStripStride = 0;
-    unsigned buttonStripTop = 0, buttonStripFrameHeight = 0;
-#endif
     SDL_GPUTexture *backbuffer_depth = nullptr;
     SDL_GPUTexture *backbuffer_resolve = nullptr;
     SDL_GPUTexture *backbuffer_copy = nullptr;
@@ -649,7 +627,7 @@ uint32_t virtualKey(SDL_Scancode code)
 #ifdef RECOMP_IOS_LIFECYCLE
 void syncIosPause(RecompD3dPresenter *presenter)
 {
-    const bool paused = presenter->suspended || presenter->guideClockPaused;
+    const bool paused = presenter->suspended;
     // The iOS DirectSound streaming cursors use guest time. Pausing SDL alone
     // would let a background interval expire or advance pending music.
     if (paused) {
@@ -944,10 +922,6 @@ bool copySceneColor(RecompD3dPresenter *p, SDL_GPUTexture *from, SDL_GPUTexture 
     SDL_EndGPUCopyPass(copy);
     return true;
 }
-
-#ifdef RECOMP_IOS_LIFECYCLE
-#include "ios_smooth_motion.inc"
-#endif
 
 void unindexTexture(RecompD3dPresenter *presenter, uint32_t slot)
 {
@@ -3164,9 +3138,6 @@ RecompD3dPresenterError submitShape(RecompD3dPresenter *p, const RecompD3dPresen
     }
     MainTextures old{p->backbuffer_color, p->backbuffer_depth, p->backbuffer_resolve,
         p->backbuffer_copy, p->frontbuffer_copy};
-#ifdef RECOMP_IOS_LIFECYCLE
-    releaseSmoothTextures(p);
-#endif
     releaseMainTextures(p->device, old);
     p->backbuffer_color = p->backbuffer_depth = p->backbuffer_resolve = nullptr;
     p->backbuffer_copy = p->frontbuffer_copy = nullptr;
@@ -3349,10 +3320,6 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
         win_flags |= SDL_WINDOW_FULLSCREEN;
     }
 
-#ifdef RECOMP_IOS_LIFECYCLE
-    // A 60 Hz guest submits two drawables per tick in Smooth Motion.
-    SDL_SetGPUAllowedFramesInFlight(device, 3);
-#endif
     SDL_Window *window = SDL_CreateWindow(
         "DOA3 Recomp", win_w, win_h, win_flags);
     if (!window || !SDL_ClaimWindowForGPUDevice(device, window)) {
@@ -3540,15 +3507,6 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     p->frontbuffer_copy = frontbuffer_copy;
     p->copy_mips = copy_levels > 1u;
     p->dummy_texture = dummy_texture;
-#ifdef RECOMP_IOS_LIFECYCLE
-    auto sendObject = reinterpret_cast<id (*)(id, SEL)>(objc_msgSend);
-    auto sendInt = reinterpret_cast<intptr_t (*)(id, SEL)>(objc_msgSend);
-    id screen = sendObject((id)objc_getClass("UIScreen"), sel_registerName("mainScreen"));
-    p->midCapable = screen && sendInt(screen, sel_registerName("maximumFramesPerSecond")) >= 120 &&
-        msaa_count == 1 && !SDL_GetHintBoolean("DOA3_DISABLE_SMOOTH_MOTION", false);
-    p->midEnabled = recomp_ios_smooth(p->midCapable);
-    SDL_SetHint("DOA3_IOS_SMOOTH_REFRESH", p->midEnabled ? "1" : "0");
-#endif
     p->msaa_count = msaa_count;
     p->msaa_samples = sample_count;
     p->filter_sampler = filter_sampler;
@@ -3686,108 +3644,20 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             return RECOMP_D3D_PRESENTER_CLOSED;
         }
 
-#ifdef RECOMP_IOS_LIFECYCLE
-        if (presenter->buttonStripFence && SDL_QueryGPUFence(presenter->device,presenter->buttonStripFence)) {
-            SDL_ReleaseGPUFence(presenter->device,presenter->buttonStripFence);
-            presenter->buttonStripFence = nullptr;
-            if (auto *pixels = SDL_MapGPUTransferBuffer(presenter->device,presenter->buttonStrip,false)) {
-                recomp_ios_read_button_strip(static_cast<const uint8_t *>(pixels),
-                    presenter->buttonStripWidth,presenter->buttonStripHeight,presenter->buttonStripStride,
-                    presenter->buttonStripTop,presenter->buttonStripFrameHeight);
-                SDL_UnmapGPUTransferBuffer(presenter->device,presenter->buttonStrip);
-            }
-            SDL_ReleaseGPUTransferBuffer(presenter->device,presenter->buttonStrip);
-            presenter->buttonStrip = nullptr;
-        }
-#endif
-        const Uint64 presentStart = SDL_GetTicksNS();
-        bool smooth = false;
-#ifdef RECOMP_IOS_LIFECYCLE
-        const Uint64 guestDuration = presenter->lastGuestPresent ? presentStart - presenter->lastGuestPresent : 0;
-        presenter->lastGuestPresent = presentStart;
-        smooth = presenter->midEnabled && !recomp_ios_guide_open();
-        if (smooth && !prepareSmoothMotion(presenter)) {
-            std::fprintf(stderr, "[presenter] iOS Smooth Motion unavailable: %s\n", SDL_GetError());
-            presenter->midCapable = presenter->midEnabled = smooth = false;
-        }
-        if (!smooth) presenter->smoothHistoryValid = false;
-        if (presenter->midEnabled || presenter->smoothFrames) {
-            presenter->smoothMaxFrameMs = std::max(presenter->smoothMaxFrameMs, guestDuration / 1e6);
-            presenter->smoothLateFrames += guestDuration > 20000000;
-            ++presenter->smoothFrames;
-            if (presentStart >= presenter->nextSmoothDiagnostic) {
-                presenter->nextSmoothDiagnostic = presentStart + 1000000000;
-                if (const char *home = std::getenv("HOME")) {
-                    const auto path = std::string(home) + "/Documents/DOA3-smooth-motion.log";
-                    if (auto *log = std::fopen(path.c_str(), "a")) {
-                        const char *displayed = SDL_GetHint("DOA3_IOS_DISPLAYED_DRAWABLES");
-                        const char *metalMisses = SDL_GetHint("DOA3_IOS_DRAWABLE_MISSES");
-                        std::fprintf(log, "t=%.3f method=composition-aligned frames=%u native=%u midpoint=%u repeat=%u direct=%u "
-                            "missed=%u late=%u max_frame_ms=%.2f max_mid_acquire_ms=%.2f "
-                            "max_native_acquire_ms=%.2f water=%d size=%ux%u displayed_total=%s "
-                            "metal_misses=%s\n",
-                            presentStart / 1e9, presenter->smoothFrames, presenter->smoothNative,
-                            presenter->smoothMidpoints, presenter->smoothRepeats, presenter->smoothDirect, presenter->smoothMissed,
-                            presenter->smoothLateFrames, presenter->smoothMaxFrameMs, presenter->smoothMaxMidpointAcquireMs,
-                            presenter->smoothMaxNativeAcquireMs, int(waterDepthWanted(presenter)), mainWidth(presenter), mainHeight(presenter),
-                            displayed ? displayed : "unavailable", metalMisses ? metalMisses : "unavailable");
-                        std::fclose(log);
-                    }
-                }
-                presenter->smoothFrames = presenter->smoothNative = presenter->smoothMidpoints = 0;
-                presenter->smoothMissed = presenter->smoothLateFrames = presenter->smoothRepeats = presenter->smoothDirect = 0;
-                presenter->smoothMaxFrameMs = presenter->smoothMaxMidpointAcquireMs = presenter->smoothMaxNativeAcquireMs = 0;
-            }
-        }
-#endif
         SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
-        SDL_GPUTexture *shown = nullptr;
-        for (int phase = smooth ? 0 : 1; phase <= 1; ++phase) {
-        SDL_GPUTexture *frame = presenter->backbuffer_resolve;
-        bool midpointDirect = false;
+        SDL_GPUTexture *shown = presenter->backbuffer_resolve;
         SDL_GPUTexture *swapchain_tex = nullptr;
         Uint32 swap_w = 0, swap_h = 0;
-        const auto acquire = phase == 0 ? SDL_AcquireGPUSwapchainTexture :
-                                          SDL_WaitAndAcquireGPUSwapchainTexture;
-#ifdef RECOMP_IOS_LIFECYCLE
-        const Uint64 acquireStart = SDL_GetTicksNS();
-#endif
-        const bool acquired = acquire(cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
-#ifdef RECOMP_IOS_LIFECYCLE
-        if (presenter->midEnabled) {
-            double &longestAcquire = phase == 0 ? presenter->smoothMaxMidpointAcquireMs :
-                                                  presenter->smoothMaxNativeAcquireMs;
-            longestAcquire = std::max(longestAcquire, (SDL_GetTicksNS() - acquireStart) / 1e6);
-            presenter->smoothNative += acquired && swapchain_tex && phase == 1;
-            if (phase == 0) {
-                const bool available = acquired && swapchain_tex && swap_w && swap_h;
-                const bool frontend = recomp_ios_frontend_frame();
-                // At native size the shader can write straight to the drawable.
-                // Scaled and letterboxed views keep the existing blit path.
-                const bool direct = available && !frontend &&
-                    swap_w == mainWidth(presenter) && swap_h == mainHeight(presenter) &&
-                    SDL_GetGPUSwapchainTextureFormat(presenter->device, presenter->window) ==
-                        SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
-                frame = makeSmoothFrame(presenter, cmdbuf, guestDuration < 50000000,
-                    frontend, available, direct ? swapchain_tex : nullptr);
-                midpointDirect = direct && frame == swapchain_tex;
-                presenter->smoothDirect += midpointDirect;
-                presenter->smoothMidpoints += available && frame != presenter->backbuffer_resolve;
-                presenter->smoothRepeats += available && frame == presenter->backbuffer_resolve;
-                presenter->smoothMissed += !available;
-            }
-        }
-#endif
-        shown = frame;
-        if (phase == 0 && (!acquired || !swapchain_tex)) continue;
-        if (!midpointDirect && presenter->gamma_enabled) {
+        const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(
+            cmdbuf, presenter->window, &swapchain_tex, &swap_w, &swap_h);
+        if (presenter->gamma_enabled) {
             SDL_GPUColorTargetInfo gamma_target{};
             gamma_target.texture = presenter->gamma_target;
             gamma_target.load_op = SDL_GPU_LOADOP_DONT_CARE;
             gamma_target.store_op = SDL_GPU_STOREOP_STORE;
             if (SDL_GPURenderPass *pass = SDL_BeginGPURenderPass(cmdbuf, &gamma_target, 1, nullptr)) {
                 SDL_BindGPUGraphicsPipeline(pass, presenter->gamma_pipeline);
-                const SDL_GPUTextureSamplerBinding pixels{frame, presenter->point_sampler};
+                const SDL_GPUTextureSamplerBinding pixels{shown, presenter->point_sampler};
                 SDL_BindGPUFragmentSamplers(pass, 0, &pixels, 1);
                 SDL_PushGPUFragmentUniformData(cmdbuf, 0, presenter->gamma_ramp, sizeof presenter->gamma_ramp);
                 SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
@@ -3797,70 +3667,68 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
         if (acquired) {
             if (swapchain_tex && swap_w > 0 && swap_h > 0) {
-                if (!midpointDirect) {
-                    SDL_GPUBlitInfo blit{};
-                    blit.destination.texture = swapchain_tex;
+                SDL_GPUBlitInfo blit{};
+                blit.destination.texture = swapchain_tex;
 
-                    float src_aspect = static_cast<float>(
-                        presentClientWidth(presenter, mainHeight(presenter))) / mainHeight(presenter);
+                float src_aspect = static_cast<float>(
+                    presentClientWidth(presenter, mainHeight(presenter))) / mainHeight(presenter);
 #ifdef RECOMP_IOS_LIFECYCLE
-                    const bool frontend = recomp_ios_frontend_frame();
-                    src_aspect = frontend ? iosUiAspect : static_cast<float>(swap_w) / swap_h;
+                const bool frontend = recomp_ios_frontend_frame();
+                src_aspect = frontend ? iosUiAspect : static_cast<float>(swap_w) / swap_h;
 #endif
-                    const float dst_aspect = static_cast<float>(swap_w) / swap_h;
-                    int dst_x = 0, dst_y = 0, dst_w = swap_w, dst_h = swap_h;
-                    if (dst_aspect > src_aspect) {
-                        dst_w = static_cast<int>(swap_h * src_aspect + 0.5f);
-                        dst_x = (swap_w - dst_w) / 2;
-                    } else {
-                        dst_h = static_cast<int>(swap_w / src_aspect + 0.5f);
-                        dst_y = (swap_h - dst_h) / 2;
-                    }
-
-                    /* A picture well above the window's size blits from the mip
-                       that matches it, built from a copy of what is shown. */
-                    SDL_GPUTexture *source = shown;
-                    uint32_t source_w = mainWidth(presenter);
-                    uint32_t source_h = mainHeight(presenter);
-                    uint32_t mip = presentMipLevel(source_w, source_h,
-                        static_cast<uint32_t>(dst_w), static_cast<uint32_t>(dst_h));
-                    SDL_GPUCopyPass *mip_pass = mip != 0u && ensurePresentTexture(presenter)
-                        ? SDL_BeginGPUCopyPass(cmdbuf) : nullptr;
-                    if (mip_pass != nullptr) {
-                        const SDL_GPUTextureLocation from{shown, 0, 0, 0, 0, 0};
-                        const SDL_GPUTextureLocation to{presenter->present_texture, 0, 0, 0, 0, 0};
-                        SDL_CopyGPUTextureToTexture(mip_pass, &from, &to, source_w, source_h, 1, false);
-                        SDL_EndGPUCopyPass(mip_pass);
-                        SDL_GenerateMipmapsForGPUTexture(cmdbuf, presenter->present_texture);
-                        source = presenter->present_texture;
-                        source_w = (std::max)(source_w >> mip, 1u);
-                        source_h = (std::max)(source_h >> mip, 1u);
-                    } else {
-                        mip = 0u;
-                    }
-                    blit.source.texture = source;
-                    blit.source.mip_level = mip;
-                    blit.source.w = source_w;
-#ifdef RECOMP_IOS_LIFECYCLE
-                    if (frontend && presenter->widescreen) {
-                        // The guest texture can be anamorphic at 1x. Crop against
-                        // the logical display aspect so 16:9 preserves proportions.
-                        const float fraction = iosUiCanvasFraction(presenter);
-                        blit.source.w = std::clamp(
-                            static_cast<uint32_t>(source_w * fraction + 0.5), 1u, source_w);
-                        blit.source.x = (source_w - blit.source.w) / 2u;
-                    }
-#endif
-                    blit.source.h = source_h;
-                    blit.destination.x = dst_x;
-                    blit.destination.y = dst_y;
-                    blit.destination.w = dst_w;
-                    blit.destination.h = dst_h;
-                    blit.load_op = SDL_GPU_LOADOP_CLEAR;
-                    blit.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
-                    blit.filter = SDL_GPU_FILTER_LINEAR;
-                    SDL_BlitGPUTexture(cmdbuf, &blit);
+                const float dst_aspect = static_cast<float>(swap_w) / swap_h;
+                int dst_x = 0, dst_y = 0, dst_w = swap_w, dst_h = swap_h;
+                if (dst_aspect > src_aspect) {
+                    dst_w = static_cast<int>(swap_h * src_aspect + 0.5f);
+                    dst_x = (swap_w - dst_w) / 2;
+                } else {
+                    dst_h = static_cast<int>(swap_w / src_aspect + 0.5f);
+                    dst_y = (swap_h - dst_h) / 2;
                 }
+
+                /* A picture well above the window's size blits from the mip
+                   that matches it, built from a copy of what is shown. */
+                SDL_GPUTexture *source = shown;
+                uint32_t source_w = mainWidth(presenter);
+                uint32_t source_h = mainHeight(presenter);
+                uint32_t mip = presentMipLevel(source_w, source_h,
+                    static_cast<uint32_t>(dst_w), static_cast<uint32_t>(dst_h));
+                SDL_GPUCopyPass *mip_pass = mip != 0u && ensurePresentTexture(presenter)
+                    ? SDL_BeginGPUCopyPass(cmdbuf) : nullptr;
+                if (mip_pass != nullptr) {
+                    const SDL_GPUTextureLocation from{shown, 0, 0, 0, 0, 0};
+                    const SDL_GPUTextureLocation to{presenter->present_texture, 0, 0, 0, 0, 0};
+                    SDL_CopyGPUTextureToTexture(mip_pass, &from, &to, source_w, source_h, 1, false);
+                    SDL_EndGPUCopyPass(mip_pass);
+                    SDL_GenerateMipmapsForGPUTexture(cmdbuf, presenter->present_texture);
+                    source = presenter->present_texture;
+                    source_w = (std::max)(source_w >> mip, 1u);
+                    source_h = (std::max)(source_h >> mip, 1u);
+                } else {
+                    mip = 0u;
+                }
+                blit.source.texture = source;
+                blit.source.mip_level = mip;
+                blit.source.w = source_w;
+#ifdef RECOMP_IOS_LIFECYCLE
+                if (frontend && presenter->widescreen) {
+                    // The guest texture can be anamorphic at 1x. Crop against
+                    // the logical display aspect so 16:9 preserves proportions.
+                    const float fraction = iosUiCanvasFraction(presenter);
+                    blit.source.w = std::clamp(
+                        static_cast<uint32_t>(source_w * fraction + 0.5), 1u, source_w);
+                    blit.source.x = (source_w - blit.source.w) / 2u;
+                }
+#endif
+                blit.source.h = source_h;
+                blit.destination.x = dst_x;
+                blit.destination.y = dst_y;
+                blit.destination.w = dst_w;
+                blit.destination.h = dst_h;
+                blit.load_op = SDL_GPU_LOADOP_CLEAR;
+                blit.clear_color = {0.0f, 0.0f, 0.0f, 1.0f};
+                blit.filter = SDL_GPU_FILTER_LINEAR;
+                SDL_BlitGPUTexture(cmdbuf, &blit);
                 // The runtime's overlay text goes on the window, not the
                 // game's back buffer, which the game reads back as its front
                 // buffer.
@@ -3871,52 +3739,6 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             }
         }
 
-        #ifdef RECOMP_IOS_LIFECYCLE
-        if (phase == 1 && recomp_ios_guide_open()) {
-            smooth = false;
-            presenter->smoothHistoryValid = false;
-            if (!presenter->guideClockPaused) {
-                presenter->guideClockPaused = true;
-                syncIosPause(presenter);
-            }
-            SDL_SubmitGPUCommandBuffer(cmdbuf);
-            presenter->current_command_buffer = nullptr;
-            do {
-                SDL_Delay(16);
-                pumpEvents(presenter);
-            } while (presenter->suspended && !presenter->close_requested);
-            if (presenter->close_requested) {
-                presenter->guideClockPaused = false;
-                syncIosPause(presenter);
-                return RECOMP_D3D_PRESENTER_CLOSED;
-            }
-            if (!recomp_ios_guide_open()) {
-                presenter->guideClockPaused = false;
-                syncIosPause(presenter);
-            }
-            cmdbuf = getCommandBuffer(presenter);
-            phase = 0;
-            continue;
-        }
-        const bool wantsSmooth = recomp_ios_smooth(presenter->midCapable);
-        SDL_SetHint("DOA3_IOS_SMOOTH_REFRESH", wantsSmooth ? "1" : "0");
-        presenter->midEnabled = wantsSmooth;
-#endif
-        if (phase == 0) {
-            SDL_SubmitGPUCommandBuffer(cmdbuf);
-            presenter->current_command_buffer = nullptr;
-            cmdbuf = getCommandBuffer(presenter);
-        }
-        }
-
-#ifdef RECOMP_IOS_LIFECYCLE
-        // Let the midpoint command buffer finish without waiting for this
-        // full-resolution copy. It is ordered before the next guest frame.
-        if (smooth && presenter->midEnabled) {
-            presenter->smoothHistoryValid = copySceneColor(
-                presenter, presenter->backbuffer_resolve, presenter->smoothHistory);
-        }
-#endif
         if (presenter->frontbuffer_copy && presenter->frontbuffer_used) {
             SDL_GPUCopyPass *copypass = SDL_BeginGPUCopyPass(cmdbuf);
             if (copypass) {
@@ -3966,42 +3788,6 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             SDL_ReleaseGPUTransferBuffer(presenter->device, dump);
         } else if (recomp_screenshot_take_request()) {
             saveScreenshot(presenter, cmdbuf, shown);
-#ifdef RECOMP_IOS_LIFECYCLE
-        } else if (!presenter->buttonStripFence && presentStart >= presenter->nextButtonStrip &&
-            recomp_ios_wants_icons()) {
-            // Sample the finished menu regardless of the source texture format
-            // or whether the game batches the buttons with other sprites.
-            presenter->nextButtonStrip = presentStart + 1500000000;
-            const float canvasWidth = mainWidth(presenter)*iosUiCanvasFraction(presenter);
-            const unsigned left = unsigned((mainWidth(presenter)-canvasWidth)*.5f + canvasWidth*.57f);
-            const unsigned width = unsigned(canvasWidth*.23f);
-            const unsigned fullHeight = mainHeight(presenter);
-            const unsigned top = unsigned(fullHeight*.12f);
-            const unsigned height = unsigned(fullHeight*.66f);
-            // Pad each linear row to 256 bytes for Metal's texture readback.
-            const unsigned stride = (width + 63u) & ~63u;
-            SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,stride*height*4,0};
-            presenter->buttonStrip = SDL_CreateGPUTransferBuffer(presenter->device,&info);
-            SDL_GPUCopyPass *pass = presenter->buttonStrip ? SDL_BeginGPUCopyPass(cmdbuf) : nullptr;
-            if (pass) {
-                const SDL_GPUTextureRegion region{presenter->backbuffer_resolve,0,0,left,top,0,width,height,1};
-                const SDL_GPUTextureTransferInfo destination{presenter->buttonStrip,0,stride,height};
-                SDL_DownloadFromGPUTexture(pass,&region,&destination);
-                SDL_EndGPUCopyPass(pass);
-                presenter->buttonStripWidth = width;
-                presenter->buttonStripStride = stride;
-                presenter->buttonStripHeight = height;
-                presenter->buttonStripTop = top;
-                presenter->buttonStripFrameHeight = fullHeight;
-                presenter->buttonStripFence = SDL_SubmitGPUCommandBufferAndAcquireFence(cmdbuf);
-            } else {
-                SDL_SubmitGPUCommandBuffer(cmdbuf);
-            }
-            if (!presenter->buttonStripFence && presenter->buttonStrip) {
-                SDL_ReleaseGPUTransferBuffer(presenter->device,presenter->buttonStrip);
-                presenter->buttonStrip = nullptr;
-            }
-#endif
         } else {
             SDL_SubmitGPUCommandBuffer(cmdbuf);
         }
@@ -4613,19 +4399,8 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
     if (p->dummy_texture) SDL_ReleaseGPUTexture(p->device, p->dummy_texture);
     if (p->water_color) SDL_ReleaseGPUTexture(p->device, p->water_color);
     if (p->water_depth) SDL_ReleaseGPUTexture(p->device, p->water_depth);
-#ifdef RECOMP_IOS_LIFECYCLE
-    releaseSmoothTextures(p);
-    if (p->smoothMotionPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothMotionPipeline);
-    if (p->smoothAlignPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothAlignPipeline);
-    if (p->smoothBlendPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothBlendPipeline);
-    if (p->smoothGammaPipeline) SDL_ReleaseGPUGraphicsPipeline(p->device, p->smoothGammaPipeline);
-#endif
     if (p->backbuffer_color) SDL_ReleaseGPUTexture(p->device, p->backbuffer_color);
     if (p->backbuffer_depth) SDL_ReleaseGPUTexture(p->device, p->backbuffer_depth);
-#ifdef RECOMP_IOS_LIFECYCLE
-    if (p->buttonStripFence) SDL_ReleaseGPUFence(p->device,p->buttonStripFence);
-    if (p->buttonStrip) SDL_ReleaseGPUTransferBuffer(p->device,p->buttonStrip);
-#endif
     if (p->backbuffer_resolve && p->backbuffer_resolve != p->backbuffer_color) SDL_ReleaseGPUTexture(p->device, p->backbuffer_resolve);
     if (p->backbuffer_copy) SDL_ReleaseGPUTexture(p->device, p->backbuffer_copy);
     if (p->frontbuffer_copy) SDL_ReleaseGPUTexture(p->device, p->frontbuffer_copy);

@@ -12,16 +12,7 @@
 #include "input_model.h"
 #include <SDL3/SDL_gamepad.h>
 #include <algorithm>
-#include <cmath>
 #include <vector>
-#include <array>
-#include "d3d_presenter.h"
-#include <fstream>
-#include <string>
-#include <cstring>
-#include <SDL3/SDL_filesystem.h>
-extern "C" SDL_Gamepad *recomp_ios_primary_pad(void);
-#include "ios_guide.inc"
 extern "C" void recomp_ios_touch_set_pad(const RecompInputGamepad *pad);
 #endif
 
@@ -70,7 +61,6 @@ void drawTouchPad(ImVec2 size)
 {
     touch_aspect = size.x / size.y;
     ImDrawList *draw = ImGui::GetForegroundDrawList();
-    draw->AddText(ImGui::GetFont(), size.y*.032f, {size.x*.46f,size.y*.04f}, IM_COL32_WHITE, "Guide");
     for (const auto &button : buttons) {
         const ImVec2 center(button.x * size.x, button.y * size.y);
         const float radius = touch_radius * size.y;
@@ -141,7 +131,6 @@ void recomp_ios_touch_reset(void)
 
 void recomp_ios_touch_refresh(void)
 {
-    pollGuide(recomp_ios_primary_pad());
     const bool visible = !SDL_HasGamepad();
     if (visible != touch_visible) recomp_ios_touch_reset();
     touch_visible = visible;
@@ -150,15 +139,6 @@ void recomp_ios_touch_refresh(void)
 void recomp_ios_touch_event(const SDL_Event &event)
 {
     const auto &touch = event.tfinger;
-    if (guideOpen) {
-        if (event.type == SDL_EVENT_FINGER_DOWN) guideTouch(touch.x,touch.y);
-        return;
-    }
-    if (!touch_visible) return;
-    if (event.type == SDL_EVENT_FINGER_DOWN && touch.x>.43f && touch.x<.57f && touch.y<.11f) {
-        openGuide(true);
-        return;
-    }
     const auto finger = std::find_if(fingers.begin(), fingers.end(), [&](const Finger &entry) {
         return entry.device == touch.touchID && entry.id == touch.fingerID;
     });
@@ -180,17 +160,7 @@ void recomp_overlay_sdl_gpu_draw(SDL_GPUDevice *device, SDL_Window *window,
 {
     bool show_touch = false;
 #ifdef RECOMP_IOS_LIFECYCLE
-    loadGuide();
-    static Uint64 startTime;
-    static unsigned count, rate;
-    const Uint64 stamp=SDL_GetTicksNS();
-    if (!settings.fps || guideOpen || !startTime || stamp-startTime>2000000000ull) {
-        startTime=stamp; count=rate=0;
-    } else if (++count && stamp-startTime>=500000000ull) {
-        rate=unsigned(std::lround(count*1e9/(stamp-startTime)));
-        startTime=stamp; count=0;
-    }
-    show_touch = touch_visible || guideOpen || settings.fps;
+    show_touch = touch_visible;
 #endif
     if (device == nullptr || window == nullptr || command_buffer == nullptr || target == nullptr ||
         width == 0u || height == 0u || (!show_touch && recomp_overlay_empty(text))) {
@@ -211,19 +181,7 @@ void recomp_overlay_sdl_gpu_draw(SDL_GPUDevice *device, SDL_Window *window,
         recomp_overlay_imgui_build(*text, io.DisplaySize.x, io.DisplaySize.y);
     }
 #ifdef RECOMP_IOS_LIFECYCLE
-    if (guideOpen) drawGuide(io.DisplaySize);
-    else {
-        if (touch_visible) drawTouchPad(io.DisplaySize);
-        if (settings.fps && rate) {
-            char value[24];
-            std::snprintf(value,sizeof value,"%u FPS",rate);
-            const float h=io.DisplaySize.y*.032f;
-            ImVec2 origin(io.DisplaySize.x*.06f,io.DisplaySize.y*.035f);
-            auto *draw=ImGui::GetForegroundDrawList();
-            draw->AddRectFilled(origin,{origin.x+h*4.5f,origin.y+h*1.2f},IM_COL32(0,0,0,180));
-            draw->AddText(ImGui::GetFont(),h,origin,IM_COL32_WHITE,value);
-        }
-    }
+    if (touch_visible) drawTouchPad(io.DisplaySize);
 #endif
     ImGui::Render();
     ImDrawData *draw_data = ImGui::GetDrawData();

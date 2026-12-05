@@ -50,19 +50,22 @@ jobs:
 
           sys.path.insert(0, "tools")
           import build_game as upstream
+          from ios_trigger_free import allow_free_on_triggers
 
           xbe = Path(os.environ["RUNNER_TEMP"]) / "doa3-input" / "Default.xbe"
           _, version = upstream.disc_version(xbe.parent)
           recipe = upstream.ROOT / "tools" / version["recipe"]
           work = Path(os.environ["RUNNER_TEMP"]) / "doa3-lift"
           work.mkdir()
+          patched_xbe = work / "Default.xbe"
+          allow_free_on_triggers(xbe, patched_xbe)
           generated = work / "generated"
           functions = work / "functions.json"
           functions.write_bytes(gzip.decompress((recipe / "functions.json.gz").read_bytes()))
           import subprocess
 
           command = [
-              sys.executable, "-u", "-m", "tools.recomp", str(xbe),
+              sys.executable, "-u", "-m", "tools.recomp", str(patched_xbe),
               "--all", "--split", "1000", "--game-name", "Dead or Alive 3",
               "--functions", str(functions), "--disasm-dir", str(work / "none"),
               "--func-id-dir", str(work / "none"), "--abi-dir", str(work / "none"),
@@ -76,8 +79,9 @@ jobs:
                              stderr=subprocess.STDOUT, check=True)
           upstream.use_windows_newlines(generated)
           manifest, ebp = upstream.program_manifest(generated)
-          if (manifest, ebp) != (version["program"], version["ebp"]):
-              raise SystemExit("Generated program does not match the upstream manifest.")
+          # Japan 3.1 with the two controller menu branches patched above.
+          if (manifest, ebp) != ("698b4f530cca529172a6da2aef6775e4365c81eed37ed7ab0f6a9eba8fa738d1", version["ebp"]):
+              raise SystemExit("Generated program does not match the iOS controller patch manifest.")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"DOA3_GENERATED={generated}\nDOA3_MANIFEST={manifest}\nDOA3_EBP={ebp}\n")
           PY
@@ -140,21 +144,6 @@ jobs:
           )"
           test -d "$DEVELOPER_DIR"
           xcrun --sdk iphoneos --show-sdk-version
-          python3 - "$RUNNER_TEMP/doa3-smooth.metal" <<'PY_METAL'
-          from pathlib import Path
-          import sys
-          source = Path("recomp-runtime/ios_smooth_motion.inc").read_text()
-          shader = source.split('R"(', 1)[1].split(')";', 1)[0]
-          Path(sys.argv[1]).write_text(shader)
-          PY_METAL
-          if ! xcrun --sdk iphoneos metal -c "$RUNNER_TEMP/doa3-smooth.metal" \
-            -o "$RUNNER_TEMP/doa3-smooth.air" >"$RUNNER_TEMP/doa3-metal.log" 2>&1; then
-            cat "$RUNNER_TEMP/doa3-metal.log"
-            if ! grep -Eqi 'missing Metal Toolchain|unable to find utility "metal"' "$RUNNER_TEMP/doa3-metal.log"; then
-              exit 1
-            fi
-            echo '::warning::Offline Metal compiler unavailable on this runner.'
-          fi
           python3 "$RUNNER_TEMP/compat/tools/convert_app.py" "$mac" "$app" com.doa3re.ios --profile /dev/null --identity - --team UNSIGNED --no-metal-hud
           git -C "$RUNNER_TEMP/sdl" apply "$GITHUB_WORKSPACE/recomp-runtime/ios-metal-layout.patch"
           cmake -S "$RUNNER_TEMP/sdl" -B build/sdl-ios -G Ninja -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_BUILD_TYPE=Release -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF
