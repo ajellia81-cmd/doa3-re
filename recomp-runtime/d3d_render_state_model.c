@@ -1,5 +1,7 @@
 #include "d3d_render_state_model.h"
+#include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 enum {
     D3D_SIMPLE_COMMAND_BASE = 0x00040000u,
@@ -7,6 +9,7 @@ enum {
     /* NV2A Kelvin method offsets, as written by the Xbox D3D8 driver. */
     D3D_METHOD_ALPHA_TEST_ENABLE = D3D_SIMPLE_COMMAND_BASE | 0x0300u,
     D3D_METHOD_BLEND_ENABLE = D3D_SIMPLE_COMMAND_BASE | 0x0304u,
+    D3D_METHOD_POLYGON_OFFSET_FILL = D3D_SIMPLE_COMMAND_BASE | 0x0338u,
     D3D_METHOD_ALPHA_FUNC = D3D_SIMPLE_COMMAND_BASE | 0x033cu,
     D3D_METHOD_ALPHA_REF = D3D_SIMPLE_COMMAND_BASE | 0x0340u,
     D3D_METHOD_BLEND_SRC = D3D_SIMPLE_COMMAND_BASE | 0x0344u,
@@ -23,6 +26,8 @@ enum {
     D3D_METHOD_STENCIL_FAIL = D3D_SIMPLE_COMMAND_BASE | 0x0370u,
     D3D_METHOD_STENCIL_ZFAIL = D3D_SIMPLE_COMMAND_BASE | 0x0374u,
     D3D_METHOD_STENCIL_PASS = D3D_SIMPLE_COMMAND_BASE | 0x0378u,
+    D3D_METHOD_POLYGON_OFFSET_SLOPE = D3D_SIMPLE_COMMAND_BASE | 0x0384u,
+    D3D_METHOD_POLYGON_OFFSET_BIAS = D3D_SIMPLE_COMMAND_BASE | 0x0388u,
     /* Comparisons arrive as GL enums, NEVER through ALWAYS. */
     D3D_NV_COMPARE_BASE = 0x00000200u,
     D3D_NV_COMPARE_LAST = 0x00000207u,
@@ -253,6 +258,15 @@ static bool simple_or_absent(
     return recomp_d3d_get_simple_render_state(model, method, value);
 }
 
+static float polygon_offset_value(const RecompD3dRenderStateModel *model, uint32_t method)
+{
+    uint32_t bits = 0u;
+    float value;
+    simple_or_absent(model, method, &bits);
+    memcpy(&value, &bits, sizeof value);
+    return isfinite(value) ? value : 0.0f;
+}
+
 void recomp_d3d_depth_state(
     const RecompD3dRenderStateModel *model,
     RecompD3dDepthState *state)
@@ -278,6 +292,8 @@ void recomp_d3d_depth_state(
     state->stencil_fail = RECOMP_D3D_STENCIL_KEEP;
     state->stencil_zfail = RECOMP_D3D_STENCIL_KEEP;
     state->stencil_pass = RECOMP_D3D_STENCIL_KEEP;
+    state->polygon_offset_bias = 0.0f;
+    state->polygon_offset_slope = 0.0f;
 
     if (model == NULL) {
         return;
@@ -288,6 +304,11 @@ void recomp_d3d_depth_state(
        the test. */
     state->depth_test_enable = model->z_enable != D3D_ZBUFFER_FALSE;
     state->stencil_enable = model->stencil_enable != 0u;
+
+    if (simple_or_absent(model, D3D_METHOD_POLYGON_OFFSET_FILL, &value) && value != 0u) {
+        state->polygon_offset_bias = polygon_offset_value(model, D3D_METHOD_POLYGON_OFFSET_BIAS);
+        state->polygon_offset_slope = polygon_offset_value(model, D3D_METHOD_POLYGON_OFFSET_SLOPE);
+    }
 
     if (simple_or_absent(model, D3D_METHOD_DEPTH_MASK, &value)) {
         state->depth_write_enable = value != 0u;

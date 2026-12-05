@@ -105,6 +105,17 @@ static int depth_state_test(void)
         "alpha func greater", state.alpha_func, RECOMP_D3D_COMPARE_GREATER);
     passed &= expect_u32("alpha ref", state.alpha_ref, 1u);
 
+    recomp_d3d_set_simple_render_state(&model, 0x40384u, 0xbf000000u);
+    recomp_d3d_set_simple_render_state(&model, 0x40388u, 0xc0000000u);
+    recomp_d3d_set_simple_render_state(&model, 0x40338u, 1u);
+    recomp_d3d_depth_state(&model, &state);
+    passed &= expect_u32("polygon offset reaches the draw",
+        state.polygon_offset_bias == -2.0f && state.polygon_offset_slope == -0.5f, 1u);
+    recomp_d3d_set_simple_render_state(&model, 0x40338u, 0u);
+    recomp_d3d_depth_state(&model, &state);
+    passed &= expect_u32("disabled polygon offset ignores saved values",
+        state.polygon_offset_bias == 0.0f && state.polygon_offset_slope == 0.0f, 1u);
+
     /* Every GL comparison enum must map, and nothing outside the range may. */
     {
         RecompD3dCompareFunc func = RECOMP_D3D_COMPARE_NEVER;

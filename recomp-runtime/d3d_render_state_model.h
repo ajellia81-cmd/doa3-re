@@ -117,6 +117,9 @@ typedef struct RecompD3dDepthState {
     RecompD3dStencilOp stencil_fail;
     RecompD3dStencilOp stencil_zfail;
     RecompD3dStencilOp stencil_pass;
+    /* NV2A filled-polygon offset in guest depth units and slope units. */
+    float polygon_offset_bias;
+    float polygon_offset_slope;
 } RecompD3dDepthState;
 
 /* Translates one NV2A GL-style comparison enum (0x0200..0x0207) into a

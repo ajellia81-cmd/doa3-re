@@ -2844,6 +2844,9 @@ static void submit_doa3_draw(uint32_t primitive, uint32_t count,
         goto finished;
     }
     if (primitive == RECOMP_D3D_PT_POINTLIST) {
+        // The host triangles emulate point sprites, so fill offset is inapplicable.
+        draw->depth.polygon_offset_bias = 0.0f;
+        draw->depth.polygon_offset_slope = 0.0f;
         if (!expand_doa3_points(device, stage, stride, &layout, draw)) {
             decline = "doa3-points";
             goto finished;

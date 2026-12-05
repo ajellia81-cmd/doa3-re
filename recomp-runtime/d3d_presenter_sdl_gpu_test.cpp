@@ -263,23 +263,30 @@ static bool testDraw()
 
 // Presents with a frame dump, which writes the back buffer as a bottom-up
 // 24-bit BMP, and reads back its center pixel.
-static bool presentCenterPixel(RecompD3dPresenter *presenter, uint8_t (&bgr)[3])
+static bool presentCenterPixel(RecompD3dPresenter *presenter, uint8_t (&bgr)[3], unsigned frame = 1)
 {
     const std::string path = (std::filesystem::temp_directory_path() / ("recomp_dump_" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
     const char *dump = path.c_str();
     setenv("RECOMP_D3D_FRAME_DUMP", dump, 1);
     unsetenv("RECOMP_D3D_FRAME_DUMP_AT");
-    unsetenv("RECOMP_D3D_FRAME_DUMP_COUNT");
+    if (frame > 1)
+        setenv("RECOMP_D3D_FRAME_DUMP_COUNT", std::to_string(frame).c_str(), 1);
+    else
+        unsetenv("RECOMP_D3D_FRAME_DUMP_COUNT");
     unsetenv("RECOMP_D3D_FRAME_DUMP_INTERVAL_MS");
     RecompD3dPresenterCommand present{};
     present.type = RECOMP_D3D_PRESENTER_COMMAND_PRESENT;
-    present.data.present = {5u, 1u};
+    present.data.present = {5u, frame};
     bool read = expect("dump present", recomp_d3d_presenter_submit(presenter, &present));
     unsetenv("RECOMP_D3D_FRAME_DUMP");
 
     uint8_t header[54] = {};
-    FILE *file = std::fopen(dump, "rb");
+    char suffix[24]{};
+    if (frame > 1) std::snprintf(suffix, sizeof suffix, ".%03u.bmp", frame - 1);
+    const std::string dump_file = path + suffix;
+    unsetenv("RECOMP_D3D_FRAME_DUMP_COUNT");
+    FILE *file = std::fopen(dump_file.c_str(), "rb");
     read = read && file && std::fread(header, 1, sizeof header, file) == sizeof header;
     if (read) {
         int32_t width, height;
@@ -292,8 +299,62 @@ static bool presentCenterPixel(RecompD3dPresenter *presenter, uint8_t (&bgr)[3])
             std::fread(bgr, 1, 3, file) == 3;
     }
     if (file) std::fclose(file);
-    std::remove(dump);
+    std::remove(dump_file.c_str());
     return read;
+}
+
+static bool testPolygonOffset()
+{
+    RecompD3dPresenter *presenter = nullptr;
+    if (!expect("create for polygon offset", recomp_d3d_presenter_create(&kTestConfig, &presenter))) {
+        return false;
+    }
+
+    struct Vertex { float x, y, z; uint32_t diffuse; };
+    const Vertex vertices[] = {
+        {-1, 1, 0.5f, 0xffffffffu}, {1, 1, 0.5f, 0xffffffffu},
+        {-1, -1, 0.5f, 0xffffffffu}, {1, -1, 0.5f, 0xffffffffu},
+    };
+    const uint16_t indices[] = {0, 1, 2, 3};
+    RecompD3dPresenterCommand command{};
+    command.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW;
+    auto &draw = command.data.draw;
+    draw.primitive_type = RECOMP_D3D_PT_TRIANGLESTRIP;
+    draw.index_count = draw.vertex_count = 4;
+    draw.triangle_count = 2;
+    draw.vertex_stride = sizeof(Vertex);
+    draw.fvf = 0x42u;
+    draw.has_transform = true;
+    for (unsigned i = 0; i < 4; ++i) draw.transform[i * 5] = 1.0f;
+    draw.vertex_bytes = vertices;
+    draw.index_bytes = indices;
+    draw.blend.color_write_mask = 15u;
+    draw.use_texture_factor = true;
+    draw.depth.depth_test_enable = true;
+    draw.depth.depth_write_enable = true;
+    draw.depth.depth_func = RECOMP_D3D_COMPARE_LESS;
+
+    bool passed = true;
+    unsigned frame = 1;
+    for (const float bias : {0.0f, -2.0f, 0.0f}) {
+        auto clear = clearCommand();
+        passed &= expect("clear for polygon offset", recomp_d3d_presenter_submit(presenter, &clear));
+        draw.texture_factor = 0xffff0000u;
+        draw.depth.polygon_offset_bias = 0.0f;
+        passed &= expect("draw opaque base", recomp_d3d_presenter_submit(presenter, &command));
+        draw.texture_factor = 0xff00ff00u;
+        draw.depth.polygon_offset_bias = bias;
+        passed &= expect("draw coplanar overlay", recomp_d3d_presenter_submit(presenter, &command));
+        uint8_t bgr[3]{};
+        if (!presentCenterPixel(presenter, bgr, frame++) ||
+            bgr[1] != (bias < 0.0f ? 255 : 0) ||
+            bgr[2] != (bias < 0.0f ? 0 : 255)) {
+            std::fprintf(stderr, "FAIL polygon offset %f: bgr=%u,%u,%u\n", bias, bgr[0], bgr[1], bgr[2]);
+            passed = false;
+        }
+    }
+    passed &= expect("destroy after polygon offset", recomp_d3d_presenter_destroy(&presenter));
+    return passed;
 }
 
 // Stage 0 samples at the generated reflection coordinate instead of UV0.
@@ -972,7 +1033,7 @@ int main()
 #endif
     recomp_d3d_presenter_set_immediate_present(false);
 
-    if (!testCreateAndTicks() || !testDraw() || !testReflectionTexgen() || !testWater() ||
+    if (!testCreateAndTicks() || !testDraw() || !testPolygonOffset() || !testReflectionTexgen() || !testWater() ||
         !testWaterScene("0") || !testWaterScene("4") || !testFog() || !testMsaa() || !testClose() ||
         !testReleaseTargets() || !testReplaceQueuedTexture() || !testGamma() || !testShapeChange("2") ||
         !testShapeChange("1") || !testPresentDownscale() ||

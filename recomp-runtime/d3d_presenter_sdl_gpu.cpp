@@ -45,10 +45,11 @@ constexpr uint32_t kInitialIndexCapacity = 16u * 1024u * 1024u;  // 16 MB
 // TransformUniforms in floats: the header every draw pushes, then the
 // fixed-function lighting block. SDL's Vulkan backend binds 4 KB per uniform
 // slot, so vertex program constants live in their own slot.
-constexpr uint32_t kHeaderUniformFloats = 248u;  // water block, then fog_params, fog_color, texcoord_clamp
-constexpr uint32_t kWaterUniformStart = kHeaderUniformFloats - 12u - 88u;
+constexpr uint32_t kHeaderUniformFloats = 252u;
+constexpr uint32_t kPolygonOffsetUniform = kHeaderUniformFloats - 4u;
+constexpr uint32_t kWaterUniformStart = kPolygonOffsetUniform - 12u - 88u;
 constexpr uint32_t kLightingUniformFloats = kHeaderUniformFloats;
-constexpr uint32_t kTransformUniformFloats = 580u;
+constexpr uint32_t kTransformUniformFloats = kLightingUniformFloats + 332u;
 constexpr uint32_t kProgramConstantFloats = 192u * 4u;
 constexpr uint32_t kNoProgramConstants = UINT32_MAX;
 
@@ -87,6 +88,7 @@ struct TransformUniforms {
     float4 fog_params;
     float4 fog_color;
     float4 texcoord_clamp;
+    float4 polygon_offset;
     float4x4 directional_normals[4];
     float4 directional_base;
     float4 directional_material;
@@ -388,6 +390,7 @@ struct PipelineKey {
     SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
     SDL_GPUSampleCount sample_count = SDL_GPU_SAMPLECOUNT_1;
     bool alpha_to_coverage = false;
+    bool polygon_offset = false;
 
     bool depth_test_enable = false;
     bool depth_write_enable = false;
@@ -417,6 +420,7 @@ struct PipelineKey {
                depth_format == o.depth_format &&
                sample_count == o.sample_count &&
                alpha_to_coverage == o.alpha_to_coverage &&
+               polygon_offset == o.polygon_offset &&
                depth_test_enable == o.depth_test_enable &&
                depth_write_enable == o.depth_write_enable &&
                depth_func == o.depth_func &&
@@ -441,6 +445,7 @@ struct PipelineKeyHash {
         h ^= (static_cast<size_t>(k.primitive) << 24) ^ (static_cast<size_t>(k.cull_mode) << 28);
         h ^= (static_cast<size_t>(k.color_format) << 4) ^ (static_cast<size_t>(k.depth_format) << 12);
         h ^= (static_cast<size_t>(k.sample_count) << 30);
+        h ^= (static_cast<size_t>(k.polygon_offset) << 25);
         h ^= (static_cast<size_t>(k.color_write_mask) << 20) ^ (static_cast<size_t>(k.blend_enable) << 27);
         h ^= (static_cast<size_t>(k.src_factor) << 2) ^ (static_cast<size_t>(k.dst_factor) << 6);
         h ^= (static_cast<size_t>(k.depth_test_enable) << 1) ^ (static_cast<size_t>(k.depth_func) << 8);
@@ -1336,7 +1341,8 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
 }
 
 std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
-                           uint32_t program_count, const uint32_t (*program_tokens)[4])
+                           uint32_t program_count, const uint32_t (*program_tokens)[4],
+                           bool polygon_offset)
 {
     const bool has_normal = layout.normal_offset != RECOMP_D3D_FVF_ABSENT;
     const bool has_diffuse = layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
@@ -1554,7 +1560,10 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
     }
 
     // ps_main
-    s += "fragment float4 ps_main(VSOut in [[stage_in]],\n";
+    if (polygon_offset)
+        s += "struct OffsetFragment { float4 color [[color(0)]]; float depth [[depth(any)]]; };\n";
+    s += polygon_offset ? "fragment OffsetFragment ps_main(VSOut in [[stage_in]],\n"
+                        : "fragment float4 ps_main(VSOut in [[stage_in]],\n";
     s += "                        constant TransformUniforms &u [[buffer(0)]],\n";
     s += "                        texture2d<float> guest_texture [[texture(0)]],\n";
     s += "                        sampler guest_sampler [[sampler(0)]],\n";
@@ -1563,6 +1572,11 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
     s += "                        texture2d<float> scene_color [[texture(2)]],\n";
     s += "                        sampler scene_sampler [[sampler(2)]],\n";
     s += "                        depth2d<float> scene_depth [[texture(3)]]) {\n";
+    if (polygon_offset) {
+        s += "    float2 gradient = abs(float2(dfdx(in.position.z), dfdy(in.position.z)));\n";
+        s += "    float2 slope = gradient * u.polygon_offset.yz;\n";
+        s += "    float depth = saturate(in.position.z + (u.polygon_offset.x + max(slope.x, slope.y) * u.polygon_offset.w));\n";
+    }
     if (program_count) {
         s += "    in.texcoord /= in.program_q.x;\n";
         s += "    if (u.reflection_flags.z > 0.5) in.reflection_coord /= in.program_q.y;\n";
@@ -1697,7 +1711,7 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
     s += "        float alpha = cover * max(opacity * saturate(depth / 0.02), 0.8 * foam);\n";
     s += "        shaded = float4(color * alpha, alpha);\n";
     s += "    }\n";
-    s += "    return shaded;\n";
+    s += polygon_offset ? "    return OffsetFragment{shaded, depth};\n" : "    return shaded;\n";
     s += "}\n";
 
     return s;
@@ -1731,6 +1745,7 @@ layout(set = 1, binding = 0, std140) uniform TransformUniforms {
     vec4 fog_params;
     vec4 fog_color;
     vec4 texcoord_clamp;
+    vec4 polygon_offset;
     mat4 directional_normals[4];
     vec4 directional_base;
     vec4 directional_material;
@@ -1773,6 +1788,7 @@ layout(set = 3, binding = 0, std140) uniform TransformUniforms {
     vec4 fog_params;
     vec4 fog_color;
     vec4 texcoord_clamp;
+    vec4 polygon_offset;
     mat4 directional_normals[4];
     vec4 directional_base;
     vec4 directional_material;
@@ -2079,7 +2095,7 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
 }
 
 std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
-                                    uint32_t program_count)
+                                    uint32_t program_count, bool polygon_offset)
 {
     const bool has_diffuse = layout.diffuse_offset != RECOMP_D3D_FVF_ABSENT;
     const bool four_coords = (layout.texcoord_count == 4u);
@@ -2111,6 +2127,11 @@ std::string buildGlslFragmentShader(const RecompD3dVertexLayout &layout, uint32_
 
     s += "layout(location = 0) out vec4 out_color;\n";
     s += "void main() {\n";
+    if (polygon_offset) {
+        s += "    vec2 gradient = abs(vec2(dFdx(gl_FragCoord.z), dFdy(gl_FragCoord.z)));\n";
+        s += "    vec2 slope = gradient * u.polygon_offset.yz;\n";
+        s += "    gl_FragDepth = clamp(gl_FragCoord.z + (u.polygon_offset.x + max(slope.x, slope.y) * u.polygon_offset.w), 0.0, 1.0);\n";
+    }
     s += "    vec2 tc = v_texcoord;\n";
     s += "    vec2 refl_tc = v_reflection_coord;\n";
     if (program_count) {
@@ -2374,12 +2395,14 @@ struct ShaderBuildLog {
 };
 
 ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dVertexLayout &layout,
-                                 uint32_t fvf, uint32_t program_count, const uint32_t (*program_tokens)[4])
+                                 uint32_t fvf, uint32_t program_count, const uint32_t (*program_tokens)[4],
+                                 bool polygon_offset = false)
 {
     uint64_t shader_key = fvf ^ (static_cast<uint64_t>(program_count) << 32);
     if (program_count && program_tokens) {
         shader_key ^= programHash(program_tokens, program_count);
     }
+    if (polygon_offset) shader_key ^= UINT64_C(1) << 63;
     {
         std::lock_guard<std::mutex> lock(presenter->shader_mutex);
         auto it = presenter->shader_cache.find(shader_key);
@@ -2396,7 +2419,7 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
         if (vs_source.empty()) return rememberShaderPair(presenter, shader_key, {});
         const std::vector<uint32_t> vs_spv = compileGlslToSpirv(vs_source, SDL_GPU_SHADERSTAGE_VERTEX);
         const std::vector<uint32_t> fs_spv = compileGlslToSpirv(
-            buildGlslFragmentShader(layout, fvf, program_count), SDL_GPU_SHADERSTAGE_FRAGMENT);
+            buildGlslFragmentShader(layout, fvf, program_count, polygon_offset), SDL_GPU_SHADERSTAGE_FRAGMENT);
         if (vs_spv.empty() || fs_spv.empty()) {
             std::fprintf(stderr, "[presenter] failed to compile GLSL->SPIR-V shader fvf=0x%08X\n", fvf);
             return rememberShaderPair(presenter, shader_key, {});
@@ -2435,7 +2458,7 @@ ShaderPair getOrCreateShaderPair(RecompD3dPresenter *presenter, const RecompD3dV
         return rememberShaderPair(presenter, shader_key, {vs, fs});
     }
 
-    std::string msl = buildMslShader(layout, fvf, program_count, program_tokens);
+    std::string msl = buildMslShader(layout, fvf, program_count, program_tokens, polygon_offset);
     if (msl.empty()) return rememberShaderPair(presenter, shader_key, {});
     SDL_GPUShaderCreateInfo vs_info{};
     vs_info.code_size = msl.size();
@@ -2609,6 +2632,9 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
 
     pkey.depth_test_enable = draw.depth.depth_test_enable;
     pkey.depth_write_enable = draw.depth.depth_write_enable;
+    pkey.polygon_offset = depth_fmt != SDL_GPU_TEXTUREFORMAT_INVALID &&
+        primitive != SDL_GPU_PRIMITIVETYPE_LINELIST &&
+        (draw.depth.polygon_offset_bias != 0.0f || draw.depth.polygon_offset_slope != 0.0f);
     pkey.depth_func = (pkey.depth_test_enable || pkey.depth_write_enable)
         ? draw.depth.depth_func : RECOMP_D3D_COMPARE_LESS_EQUAL;
 
@@ -2653,7 +2679,8 @@ SDL_GPUGraphicsPipeline *getOrCreatePipeline(RecompD3dPresenter *presenter,
     }
 
     ShaderPair shaders = getOrCreateShaderPair(presenter, layout, draw.fvf, draw.program_count,
-                                               draw.program_count ? draw.program : nullptr);
+                                               draw.program_count ? draw.program : nullptr,
+                                               pkey.polygon_offset);
     if (!shaders.vertex_shader || !shaders.fragment_shader) {
         presenter->pipelines[pkey] = nullptr;  // like D3D11, do not retry a failed draw state
         return nullptr;
@@ -4107,7 +4134,7 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
             std::memcpy(constants + 144, light.stage, sizeof(light.stage));
         }
         if (draw.fog.mode != 0u && !draw.program_count) {
-            float *fog = constants + kHeaderUniformFloats - 12u;  // fog_params, fog_color
+            float *fog = constants + kPolygonOffsetUniform - 12u;  // fog_params, fog_color
             fog[0] = static_cast<float>(draw.fog.mode);
             fog[1] = draw.fog.mode == 1u ? draw.fog.end : draw.fog.density;
             fog[2] = draw.fog.mode == 1u ? 1.0f / (draw.fog.end - draw.fog.start) : 0.0f;
@@ -4115,7 +4142,15 @@ RecompD3dPresenterError recomp_d3d_presenter_submit(
         }
         recomp_d3d_quad_texcoord_clamp(draw.vertex_bytes, draw.vertex_stride,
             layout.pretransformed ? draw.vertex_count : 0u, layout.texcoord_offset,
-            constants + kHeaderUniformFloats - 4u);
+            constants + kPolygonOffsetUniform - 4u);
+
+        // NV2A adds bias in Xbox D24 units and measures the slope per guest
+        // pixel. The host depth surface is float32 and can be upscaled.
+        auto *offset = constants + kPolygonOffsetUniform;
+        offset[0] = draw.depth.polygon_offset_bias / 16777215.0f;
+        offset[1] = draw.target.offscreen ? 1.0f : target_w / static_cast<float>(presenter->config.width);
+        offset[2] = draw.target.offscreen ? 1.0f : target_h / static_cast<float>(presenter->config.height);
+        offset[3] = draw.depth.polygon_offset_slope;
 
         constants[64] = (texture != nullptr) ? 1.0f : 0.0f;
         constants[65] = draw.depth.alpha_test_enable ? 1.0f : 0.0f;
