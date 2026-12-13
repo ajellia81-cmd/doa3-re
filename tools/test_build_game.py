@@ -303,6 +303,14 @@ class BuildRecordTests(unittest.TestCase):
             self.assertEqual(runner_dir({"suffix": "-jp"}), root / "build" / "recomp-program-jp")
             self.assertEqual(runner_dir({"suffix": "-eur"}), root / "build" / "recomp-program-eur")
 
+    def test_cache_made_in_another_folder_is_moved(self):
+        with tempfile.TemporaryDirectory() as folder:
+            build = Path(folder) / "build"
+            build.mkdir()
+            for made_in, moved in ((build, False), (Path(folder) / "old" / "build", True)):
+                (build / "CMakeCache.txt").write_text(f"CMAKE_CACHEFILE_DIR:INTERNAL={made_in.as_posix()}\n")
+                self.assertEqual(build_game.cache_moved(build), moved)
+
     def test_installed_list_keeps_every_version_most_recent_last(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(build_game, "ROOT", Path(folder)):
             root = Path(folder)
@@ -409,12 +417,14 @@ class WindowsToolsTests(unittest.TestCase):
 
 
 class CostumeTests(unittest.TestCase):
-    def test_characters_take_turns_within_the_budget(self):
-        offered = [(name, name) for name in ["aya05", "aya06", "aya07", "kas17", "zac04"]]
-        with patch.object(build_game, "COSTUME_FILES", 12):
-            # The 4 files of kasA0 and aya05 leave room for 4 costumes.
-            picked = build_game.pick_costumes(offered, {"kasA0", "aya05"})
-        self.assertEqual([name for name, _ in picked], ["aya06", "kas17", "zac04", "aya07"])
+    def test_each_character_gets_only_the_room_its_menu_has(self):
+        offered = [(name, name) for name in [f"kas{n:02}" for n in range(70)] + [f"aya{n:02}" for n in range(5, 13)]
+                   + ["zac04", "kas17", "alp01"]]
+        # The menu holds 64 save costumes, and Kasumi's 2 Booster costumes keep their place;
+        # one of Ayane's is present; alp is no character the game reads.
+        picked = build_game.pick_costumes(offered, {"kasA0", "kasA1", "aya05", "SaveMeta"})
+        self.assertEqual([name for name, _ in picked],
+                         [f"kas{n:02}" for n in range(62)] + [f"aya{n:02}" for n in range(6, 13)] + ["zac04"])
 
     def test_packs_are_installed_once_and_a_bad_pack_is_skipped(self):
         archive = tempfile.SpooledTemporaryFile()

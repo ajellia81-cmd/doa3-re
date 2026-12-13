@@ -79,8 +79,8 @@ jobs:
                              stderr=subprocess.STDOUT, check=True)
           upstream.use_windows_newlines(generated)
           manifest, ebp = upstream.program_manifest(generated)
-          # Japan 3.1 with the two controller menu branches patched above.
-          if (manifest, ebp) != ("698b4f530cca529172a6da2aef6775e4365c81eed37ed7ab0f6a9eba8fa738d1", version["ebp"]):
+          # Japan 3.1 with costume paging overrides and the two controller menu branches patched above.
+          if (manifest, ebp) != ("e4abd07f9d7b49e9579dd5d55ae225eb8f2d830f4461b13c9a8ae9064a0d1178", version["ebp"]):
               raise SystemExit("Generated program does not match the iOS controller patch manifest.")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"DOA3_GENERATED={generated}\nDOA3_MANIFEST={manifest}\nDOA3_EBP={ebp}\n")
@@ -199,8 +199,26 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DOA3_PRIVATE_RELEASE_TOKEN }}
         run: |
-          gh release create "ios-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
-            build/DOA3-Japan-3.1-macOS-on-iOS-unsigned.ipa \
-            --repo ajellia81-cmd/doa3-ios-private --prerelease \
-            --title "DOA3 Japan 3.1 iOS unsigned build" \
-            --notes "ARM64 iPhone build. Install with your own extracted Japan 3.1 disc data."
+          repo=ajellia81-cmd/doa3-ios-private
+          tag="ios-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          ipa=build/DOA3-Japan-3.1-macOS-on-iOS-unsigned.ipa
+          name=${ipa##*/}
+          size=$(stat -f %z "$ipa")
+          for attempt in 1 2 3; do
+            if assets=$(gh release view "$tag" --repo "$repo" --json assets); then
+              if jq -e --arg name "$name" --argjson size "$size" \
+                'any(.assets[]; .name == $name and .size == $size and .state == "uploaded")' \
+                <<< "$assets" >/dev/null; then
+                exit 0
+              fi
+              if gh release upload "$tag" "$ipa" --repo "$repo" --clobber; then
+                exit 0
+              fi
+            elif gh release create "$tag" "$ipa" --repo "$repo" --prerelease \
+              --title "DOA3 Japan 3.1 iOS unsigned build" \
+              --notes "ARM64 iPhone build. Install with your own extracted Japan 3.1 disc data."; then
+              exit 0
+            fi
+            if [[ "$attempt" != 3 ]]; then sleep "$((attempt * 10))"; fi
+          done
+          exit 1

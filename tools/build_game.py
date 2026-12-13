@@ -40,10 +40,10 @@ WINDOWS_TOOLS = [
 VERSIONS = {
     "469cb086048020d04fbc45b05fd5c470b479f06013d77d736c0ea11df5de85df": dict(
         name="Japan 3.1", recipe="doa3-jp", forwards="program_forwards_jp.c", jp=True, eur=False, suffix="-jp",
-        program="310a103cd3670708576179e24d35644035e48958972859ec43af697a6ae36842", ebp=0),
+        program="d0883e26b10492aff445b53de7f73b4436f767a232ba72b7cf442a02b6f1d8d1", ebp=0),
     "e523dd15d0765899a43a1824c023e0219d129e9a8b41e8213e4e645755d2bfa3": dict(
         name="USA 3.0", recipe="doa3", forwards="program_forwards.c", jp=False, eur=False, suffix="",
-        program="8e244632729cb546b0eea0f48368d02a7ac98412550af94e2e0d3e3ce950c519", ebp=0),
+        program="ac7749ae9b0a91665c613f18fa30ae71f683d4e2eecf7de8ac24cbaa054db8a3", ebp=0),
     "2d1b63b072fdefcd97174afeb28a111ce9443633f3f2a12122a8dea3fca037ab": dict(
         name="Europe 3.2", recipe="doa3-eur", forwards="program_forwards_eur.c", jp=True, eur=True,
         suffix="-eur", program="6580d45e9288f5fe260ac7f1c6144e5986721b9cef242f9f39ef2a6021e8f854", ebp=0),
@@ -60,10 +60,13 @@ COSTUME_PACKS = [
     ("usagiZ's", "https://www.mediafire.com/file/edr7w004jghne10/",
      "e5a771fb06b801b25c31ca645341d632e19b6edf37280456639af87e157428b4"),
 ]
-# The costume files in the save folder, at most: 128 costumes, what the forum
-# reports a real Xbox loads. The game keeps each one open, and the runtime's 1024
-# file handles (MAX_FILE_HANDLES in recomp-runtime/kernel_file.c) fit them.
-COSTUME_FILES = 256
+# Save-folder costumes each character's select menu shows. The port's scan keeps
+# a character's first 64 names in folder order (costume IDs 0x40 to 0x7f), and the
+# menu pages through them 9 rows at a time (recomp-runtime/costume_pages_adapter.c).
+# Folder order puts the packs' kas17 before the Booster Disc's kasA0, so filling
+# past this room would hide Booster costumes.
+COSTUME_SLOTS = dict.fromkeys(("zac", "kte", "kas", "tin", "jan", "ryu", "gen", "hik", "bay", "bas",
+                               "lei", "aya", "sam", "nin", "kor", "sui", "gok"), 64)
 # Booster Disc names (kasA0) and the packs' (kas17); variants like aya07-nobow are not loaded.
 COSTUME_NAME = re.compile(r"[a-z]{3}(?:[0-9]{2}|A[0-9])")
 
@@ -357,6 +360,14 @@ def available_memory():
     return memory
 
 
+def cache_moved(build_dir):
+    """True when build_dir's cache was made in another folder, as when an older
+    release's build folder is copied into a new one; CMake refuses such a cache."""
+    text = (build_dir / "CMakeCache.txt").read_text(encoding="utf-8", errors="replace")
+    match = re.search(r"^CMAKE_CACHEFILE_DIR:INTERNAL=(.*)$", text, re.M)
+    return bool(match) and os.path.normcase(os.path.abspath(match.group(1))) != os.path.normcase(os.path.abspath(build_dir))
+
+
 def drop_stale_cache(build_dir, compiler):
     """CMake keeps a cache's first compiler and ignores CC afterwards, so drop a
     cache that names another one."""
@@ -411,20 +422,16 @@ def windows_tools():
 
 def pick_costumes(offered, present):
     """The (name, .xpr path) costumes to install from those offered, in pack
-    order, beside the costume files already present. Characters take turns, so
-    each gets a share of what fits; a present name is never replaced."""
+    order, into the room each character's menu has left beside the costumes
+    already present. A present name is never replaced."""
+    room = {prefix: slots - len({name for name in present if name[:3] == prefix and COSTUME_NAME.fullmatch(name)})
+            for prefix, slots in COSTUME_SLOTS.items()}
     queues = {}
     for name, path in offered:
-        if name not in present and name not in queues.get(name[:3], {}):
-            queues.setdefault(name[:3], {})[name] = path
-    room = (COSTUME_FILES - len(present) * 2) // 2
-    picked = []
-    while room > len(picked) and any(queues.values()):
-        for queue in queues.values():
-            if queue and room > len(picked):
-                name = next(iter(queue))
-                picked.append((name, queue.pop(name)))
-    return picked
+        queue = queues.setdefault(name[:3], {})
+        if name not in present and name not in queue and len(queue) < room.get(name[:3], 0):
+            queue[name] = path
+    return [costume for queue in queues.values() for costume in queue.items()]
 
 
 def unpack(archive, folder):
@@ -495,8 +502,8 @@ def install_costumes(play):
                 shutil.copyfile(source, partial)
                 os.replace(partial, saves / source.name)
         record.write_text("".join(f"{page}\n" for page in sorted(done | set(fetched))), encoding="utf-8")
-        print(f"Installed {len(picked)} mod costumes of {len(offered)}; the save folder holds "
-              f"{COSTUME_FILES // 2} costumes at most.", flush=True)
+        print(f"Installed {len(picked)} mod costumes of {len(offered)}; the select menu shows "
+              "up to 64 per character beside the disc's.", flush=True)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
@@ -552,7 +559,8 @@ def build(source, movies=True, extractor=None, costumes=True):
     # Visual Studio, then Ninja with w64devkit's GCC.
     generator = ["-G", "MinGW Makefiles" if windows else "Ninja", "-DCMAKE_BUILD_TYPE=Release"]
     cache = build_dir / "CMakeCache.txt"
-    if cache.exists() and f"CMAKE_GENERATOR:INTERNAL={generator[1]}\n" not in cache.read_text(errors="replace"):
+    if cache.exists() and (f"CMAKE_GENERATOR:INTERNAL={generator[1]}\n" not in cache.read_text(errors="replace")
+                           or cache_moved(build_dir)):
         shutil.rmtree(build_dir)
     if windows:
         generator += ["-DCMAKE_C_COMPILER=clang", "-DCMAKE_CXX_COMPILER=clang++"]
