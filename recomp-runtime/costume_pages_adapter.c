@@ -87,7 +87,10 @@ enum {
     /* The costume list input handler (0xcb760). */
     PRESSED = 0x009b7c10, HELD = 0x009b7c0e, MODE = 0x00596a33, QUICK = 0x00c59867,
     CYCLE = 0x000ccb80, VARIANT = 0x000ccd90, SOUND = 0x000a5610, PREVIEW = 0x000cd5a0,
-    PREVIEW_STATE = 0x009b792d, ROW_TO_ID = 0x000cd110, CONFIRM = 0x000cc760,
+    PREVIEW_STATE = 0x009b792d, BUTTON_VARIANT = 0x000cd110, CONFIRM = 0x000cc760,
+    /* The row lock (0xccc70) and the picks it checks. */
+    PLAYERS = 0x009b79d0, GROUP_SIZES = 0x0029c790, ROW_COSTUME = 0x000cd870,
+    CONFIRMED_ROW = 0x009b7c00, CONFIRMED_SELECT = 0x00588838, CONFIRMED_COSTUME = 0x005a26f8,
 };
 #else
 enum {
@@ -380,15 +383,29 @@ static uint32_t confirm_delay(void)
     return 5u - (u8(QUICK) != 0);
 }
 
-static void confirm_costume(uint32_t context, uint32_t player, uint32_t pad)
+/* The variant the pressed button picks (0xcd110: row AL, select DL, pad CL). */
+static uint32_t button_variant(uint32_t player, uint32_t pad)
 {
     recomp_runtime.registers.eax = u8(selected_row_address(player));
     recomp_runtime.registers.edx = (recomp_runtime.registers.edx & ~0xffu) | u8(player + 0x14);
     recomp_runtime.registers.ecx = pad;
-    uint32_t id = call(ROW_TO_ID, NULL, 0);
-    recomp_runtime.registers.eax = (recomp_runtime.registers.eax & ~0xffu) | (pad & 0xffu);
-    call(CONFIRM, (const uint32_t[]){context, id}, 2);
+    return call(BUTTON_VARIANT, NULL, 0) & 0xffu;
 }
+
+static void confirm_costume(uint32_t context, uint32_t pad, uint32_t variant)
+{
+    recomp_runtime.registers.eax = (recomp_runtime.registers.eax & ~0xffu) | (pad & 0xffu);
+    call(CONFIRM, (const uint32_t[]){context, variant}, 2);
+}
+
+/* costume_row_id (0xcd870): select AL, row DL, variant on the stack. */
+static unsigned row_costume(unsigned select, unsigned row, unsigned variant)
+{
+    recomp_runtime.registers.eax = select;
+    recomp_runtime.registers.edx = row;
+    return call(ROW_COSTUME, (const uint32_t[]){variant}, 1) & 0xffu;
+}
+
 #else
 /* The menu total (0xc8140): cdecl (select), rows in AL. */
 static void costume_menu_total(void)
@@ -545,6 +562,75 @@ static void confirm_costume(uint32_t context, uint32_t player, uint32_t pad)
 }
 #endif
 
+#ifdef RECOMP_DOA3_JP_BINDINGS
+/* The variants (colour swaps) a row offers: the disc group's size, or 1 for
+   a save costume. */
+static unsigned row_variants(unsigned select, unsigned row)
+{
+    if (select > 0x18) return 1;
+    unsigned disc = u8(DISC_ROWS + select);
+    unsigned unlocked = u8(UNLOCKED + u8(SELECT_TO_PREFIX + select));
+    if (row >= (unlocked < disc ? unlocked : disc)) return 1;
+    unsigned size = u8(u32(GROUP_SIZES + 4 * select) + row);
+    return size != 0 ? size : 1;
+}
+
+/* The player's team, as the game's select code reads it: the confirmed picks
+   are kept per team (team * 5 + member), not per screen column. */
+static int player_team(uint32_t player)
+{
+    return (int8_t)u8(player + 0x1a) % 2;
+}
+
+/* An opposing team's confirmed pick is this costume of this character. */
+static bool opponent_holds(uint32_t player, unsigned select, unsigned costume)
+{
+    unsigned opposing = 1 - (player_team(player) & 1);
+    for (unsigned i = 0; i < 5; ++i) {
+        unsigned entry = opposing * 5 + i;
+        if (u8(CONFIRMED_ROW + entry) != 0xff && u8(CONFIRMED_SELECT + entry) == select &&
+            u8(CONFIRMED_COSTUME + entry) == costume)
+            return true;
+    }
+    return false;
+}
+
+/* Japan 3.1's row lock (0xccc70): the row is closed to the
+   player while an opponent of the same character stands on it or holds it.
+   Rows with colour swaps stay open (costume_row_locked); the confirm below
+   keeps both players off one variant. */
+static bool row_locked(uint32_t player, unsigned row)
+{
+    unsigned select = player_select(player);
+    if (select == 0xff) return false;
+    int team = player_team(player);
+    uint32_t mine = PLAYERS + u8(player + 0x12) * 0x38u;
+    bool opponent_on_row = false;
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t other = PLAYERS + i * 0x38u;
+        if (player_team(other) != team && u8(other + 0x13) != 0 &&
+            u8(selected_row_address(other)) == row && u8(other + 0x16) == u8(mine + 0x16))
+            opponent_on_row = true;
+    }
+    unsigned variants = row_variants(select, row), held = 0;
+    for (unsigned variant = 0; variant < variants; ++variant)
+        if (opponent_holds(player, select, row_costume(select, row, variant))) ++held;
+    return costume_row_locked(variants, opponent_on_row, held);
+}
+
+/* Player in EDI, row in AL; EAX is 1 for
+   locked. The caller's registers survive, as in the original. */
+static void costume_row_lock(void)
+{
+    SavedRegisters saved = save_registers();
+    uint32_t player = recomp_runtime.registers.edi;
+    unsigned row = recomp_runtime.registers.eax & 0xffu;
+    bool locked = row_locked(player, row);
+    restore_registers(saved);
+    kernel_return_caller_cleanup(locked ? 1 : 0);
+}
+#endif
+
 /* Left/Right: the same place on the previous or next page. The row is set one
    short of it and the game's own cycle steps onto it, so its locked-row skip
    and its bookkeeping run as for Up/Down. */
@@ -590,9 +676,21 @@ static void costume_menu_input(void)
         play_sound(0x29);
     }
     if (held & 0xd10) {
+#ifdef RECOMP_DOA3_JP_BINDINGS
+        unsigned select = u8(player + 0x14);
+        uint32_t variant = button_variant(player, pad);
+        unsigned costume = row_costume(select, u8(selected_row_address(player)), variant);
+        /* A mirror match: the opponent's variant stays theirs, so this button does nothing. */
+        if (!opponent_holds(player, select, costume)) {
+            play_sound(0x24);
+            confirm_costume(context, pad, variant);
+            set_u32(player + 0x20, confirm_delay());
+        }
+#else
         play_sound(0x24);
         confirm_costume(context, player, pad);
         set_u32(player + 0x20, confirm_delay());
+#endif
     }
     recomp_runtime.registers.esp = sp;
     restore_registers(saved);
@@ -608,6 +706,9 @@ RecompFunction recomp_costume_pages_lookup(uint32_t address)
     case 0x0007e9c0u: return costume_model_load;
     case 0x000ca540u: return costume_menu_draw;
     case 0x000c7830u: return costume_menu_input;
+#ifdef RECOMP_DOA3_JP_BINDINGS
+    case 0x000c6290u: return costume_row_lock;
+#endif
     default: return NULL;
     }
 }

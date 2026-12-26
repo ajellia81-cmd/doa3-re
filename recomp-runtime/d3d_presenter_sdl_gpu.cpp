@@ -4,6 +4,7 @@
 #include "overlay_sdl_gpu.h"
 #include "screenshot.h"
 #include "d3d_draw_model.h"
+#include "d3d_sdl_gpu_state.h"
 #include "d3d_texture_model.h"
 #include "d3d_vertex_program.h"
 #include "widescreen.h"
@@ -42,6 +43,7 @@ constexpr uint32_t kPaletteBytes = 256u * 4u;
 constexpr uint64_t kTargetByteLimit = 64u * 1024u * 1024u;
 constexpr uint32_t kInitialVertexCapacity = 32u * 1024u * 1024u; // 32 MB
 constexpr uint32_t kInitialIndexCapacity = 16u * 1024u * 1024u;  // 16 MB
+constexpr uint32_t kTextureStagingBytes = 8u * 1024u * 1024u;   // larger uploads get their own transfer buffer
 // TransformUniforms in floats: the header every draw pushes, then the
 // fixed-function lighting block. SDL's Vulkan backend binds 4 KB per uniform
 // slot, so vertex program constants live in their own slot.
@@ -208,74 +210,6 @@ struct DepthTargetEntry {
     uint64_t bytes = 0;      // charged to the offscreen budget
     bool host_main = false;  // created at the scaled/MSAA main target size
 };
-
-SDL_GPUBlendFactor hostBlendFactor(RecompD3dBlendFactor factor, bool alpha_channel)
-{
-    switch (factor) {
-    case RECOMP_D3D_BLEND_ZERO: return SDL_GPU_BLENDFACTOR_ZERO;
-    case RECOMP_D3D_BLEND_ONE: return SDL_GPU_BLENDFACTOR_ONE;
-    case RECOMP_D3D_BLEND_SRC_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_SRC_ALPHA : SDL_GPU_BLENDFACTOR_SRC_COLOR;
-    case RECOMP_D3D_BLEND_INV_SRC_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA : SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
-    case RECOMP_D3D_BLEND_SRC_ALPHA: return SDL_GPU_BLENDFACTOR_SRC_ALPHA;
-    case RECOMP_D3D_BLEND_INV_SRC_ALPHA: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
-    case RECOMP_D3D_BLEND_DST_ALPHA: return SDL_GPU_BLENDFACTOR_DST_ALPHA;
-    case RECOMP_D3D_BLEND_INV_DST_ALPHA: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
-    case RECOMP_D3D_BLEND_DST_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_DST_ALPHA : SDL_GPU_BLENDFACTOR_DST_COLOR;
-    case RECOMP_D3D_BLEND_INV_DST_COLOR:
-        return alpha_channel ? SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA : SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR;
-    case RECOMP_D3D_BLEND_SRC_ALPHA_SATURATE: return SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
-    case RECOMP_D3D_BLEND_CONSTANT_COLOR:
-    case RECOMP_D3D_BLEND_CONSTANT_ALPHA: return SDL_GPU_BLENDFACTOR_CONSTANT_COLOR;
-    case RECOMP_D3D_BLEND_INV_CONSTANT_COLOR:
-    case RECOMP_D3D_BLEND_INV_CONSTANT_ALPHA: return SDL_GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR;
-    default: return SDL_GPU_BLENDFACTOR_ONE;
-    }
-}
-
-SDL_GPUBlendOp hostBlendOp(RecompD3dBlendOp op)
-{
-    switch (op) {
-    case RECOMP_D3D_BLEND_OP_MIN: return SDL_GPU_BLENDOP_MIN;
-    case RECOMP_D3D_BLEND_OP_MAX: return SDL_GPU_BLENDOP_MAX;
-    case RECOMP_D3D_BLEND_OP_SUBTRACT: return SDL_GPU_BLENDOP_SUBTRACT;
-    case RECOMP_D3D_BLEND_OP_REVERSE_SUBTRACT: return SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
-    case RECOMP_D3D_BLEND_OP_ADD:
-    default: return SDL_GPU_BLENDOP_ADD;
-    }
-}
-
-SDL_GPUCompareOp hostCompareOp(RecompD3dCompareFunc func)
-{
-    switch (func) {
-    case RECOMP_D3D_COMPARE_NEVER: return SDL_GPU_COMPAREOP_NEVER;
-    case RECOMP_D3D_COMPARE_LESS: return SDL_GPU_COMPAREOP_LESS;
-    case RECOMP_D3D_COMPARE_EQUAL: return SDL_GPU_COMPAREOP_EQUAL;
-    case RECOMP_D3D_COMPARE_LESS_EQUAL: return SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-    case RECOMP_D3D_COMPARE_GREATER: return SDL_GPU_COMPAREOP_GREATER;
-    case RECOMP_D3D_COMPARE_NOT_EQUAL: return SDL_GPU_COMPAREOP_NOT_EQUAL;
-    case RECOMP_D3D_COMPARE_GREATER_EQUAL: return SDL_GPU_COMPAREOP_GREATER_OR_EQUAL;
-    case RECOMP_D3D_COMPARE_ALWAYS: return SDL_GPU_COMPAREOP_ALWAYS;
-    default: return SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
-    }
-}
-
-SDL_GPUStencilOp hostStencilOp(RecompD3dStencilOp op)
-{
-    switch (op) {
-    case RECOMP_D3D_STENCIL_KEEP: return SDL_GPU_STENCILOP_KEEP;
-    case RECOMP_D3D_STENCIL_ZERO: return SDL_GPU_STENCILOP_ZERO;
-    case RECOMP_D3D_STENCIL_REPLACE: return SDL_GPU_STENCILOP_REPLACE;
-    case RECOMP_D3D_STENCIL_INCRSAT: return SDL_GPU_STENCILOP_INCREMENT_AND_CLAMP;
-    case RECOMP_D3D_STENCIL_DECRSAT: return SDL_GPU_STENCILOP_DECREMENT_AND_CLAMP;
-    case RECOMP_D3D_STENCIL_INVERT: return SDL_GPU_STENCILOP_INVERT;
-    case RECOMP_D3D_STENCIL_INCRWRAP: return SDL_GPU_STENCILOP_INCREMENT_AND_WRAP;
-    case RECOMP_D3D_STENCIL_DECRWRAP: return SDL_GPU_STENCILOP_DECREMENT_AND_WRAP;
-    default: return SDL_GPU_STENCILOP_KEEP;
-    }
-}
 
 SDL_GPUSamplerAddressMode hostAddressMode(uint32_t mode)
 {
@@ -457,7 +391,9 @@ struct PipelineKeyHash {
 } // namespace
 
 struct RecompD3dPresenter {
-    RecompD3dPresenterConfig config{};
+    RecompD3dPresenterConfig config{};  // its programs point at the copies below
+    RecompD3dBootProgram programs[RECOMP_D3D_BOOT_PROGRAMS] = {};
+    uint32_t program_count = 0u;
     std::thread::id owner_thread;
     SDL_Window *window = nullptr;
     SDL_GPUDevice *device = nullptr;
@@ -485,10 +421,12 @@ struct RecompD3dPresenter {
     SDL_GPUBuffer *draw_index_buffer = nullptr;
     SDL_GPUTransferBuffer *draw_vertex_transfer = nullptr;
     SDL_GPUTransferBuffer *draw_index_transfer = nullptr;
+    SDL_GPUTransferBuffer *texture_transfer = nullptr; // one staging buffer for texture uploads
     uint32_t draw_vertex_capacity = kInitialVertexCapacity;
     uint32_t draw_index_capacity = kInitialIndexCapacity;
     uint32_t draw_vertex_used = 0u;
     uint32_t draw_index_used = 0u;
+    uint32_t texture_used = 0u;
 
     // Current segment batch
     DrawSegment segment;
@@ -1119,6 +1057,52 @@ bool ensureDynamicBuffers(RecompD3dPresenter *presenter, uint32_t req_vbytes, ui
 
 void flushSegment(RecompD3dPresenter *presenter);
 
+struct TextureUpload {
+    SDL_GPUTransferBuffer *transfer = nullptr;
+    uint32_t offset = 0u;
+    uint32_t size = 0u;
+    bool staged = false;
+};
+
+/* Reserves room for one texture upload. Uploads up to 8 MiB share a staging
+   buffer, cycled when it is full; a stage change uploads hundreds of mip
+   levels in one frame, and a transfer buffer for each took time to make and,
+   two presents later, a long submit to free. */
+bool reserveTextureUpload(RecompD3dPresenter *presenter, uint32_t size, TextureUpload &upload)
+{
+    const bool staged = size <= kTextureStagingBytes;
+    SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+        staged ? kTextureStagingBytes : size, 0};
+    if (staged && presenter->texture_transfer == nullptr) {
+        presenter->texture_transfer = SDL_CreateGPUTransferBuffer(presenter->device, &info);
+    }
+    upload.transfer = staged ? presenter->texture_transfer
+                             : SDL_CreateGPUTransferBuffer(presenter->device, &info);
+    upload.size = size;
+    upload.staged = staged;
+    if (upload.transfer == nullptr) return false;
+    // D3D12 copies texels from 512-byte offsets; SDL moves any other upload to a temporary buffer.
+    uint32_t offset = staged ? (presenter->texture_used + 511u) & ~511u : 0u;
+    if (offset + size > info.size) offset = 0u;
+    upload.offset = offset;
+    return true;
+}
+
+/* Maps the upload's room. cycle starts the staging buffer again, keeping the
+   bytes that recorded uploads still read. */
+void *mapTextureUpload(RecompD3dPresenter *presenter, const TextureUpload &upload, bool &cycle)
+{
+    cycle = upload.staged && upload.offset == 0u;
+    return SDL_MapGPUTransferBuffer(presenter->device, upload.transfer, cycle);
+}
+
+void finishTextureUpload(RecompD3dPresenter *presenter, TextureUpload &upload, bool mapped)
+{
+    // A failed map at offset 0 did not cycle, so the next upload must start again too.
+    if (upload.staged && mapped) presenter->texture_used = upload.offset + upload.size;
+    else if (!upload.staged) SDL_ReleaseGPUTransferBuffer(presenter->device, upload.transfer);
+}
+
 SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPresenterDrawCommand &draw)
 {
     const RecompD3dTextureDesc &desc = draw.texture;
@@ -1194,27 +1178,27 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                 // Queued draws sampled the old contents; record them before the upload.
                 if (!presenter->segment.draws.empty()) flushSegment(presenter);
                 const uint32_t tbuf_size = desc.width * desc.height * 4u;
-                SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, tbuf_size, 0};
-                SDL_GPUTransferBuffer *tbuf = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
-                if (tbuf) {
-                    void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, false);
+                TextureUpload upload;
+                if (reserveTextureUpload(presenter, tbuf_size, upload)) {
+                    bool cycle = false;
+                    void *map = mapTextureUpload(presenter, upload, cycle);
                     if (map) {
                         const auto *src = static_cast<const uint8_t *>(draw.texture_bytes);
-                        auto *dst = static_cast<uint8_t *>(map);
+                        auto *dst = static_cast<uint8_t *>(map) + upload.offset;
                         for (uint32_t y = 0u; y < desc.height; ++y) {
                             std::memcpy(dst + y * (desc.width * 4u), src + y * desc.pitch, desc.width * 4u);
                         }
-                        SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
+                        SDL_UnmapGPUTransferBuffer(presenter->device, upload.transfer);
                         SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
                         SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
                         if (cpass) {
-                            SDL_GPUTextureTransferInfo src_info{tbuf, 0, desc.width, desc.height};
+                            SDL_GPUTextureTransferInfo src_info{upload.transfer, upload.offset, desc.width, desc.height};
                             SDL_GPUTextureRegion dst_reg{entry.texture, 0, 0, 0, 0, 0, desc.width, desc.height, 1};
                             SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
                             SDL_EndGPUCopyPass(cpass);
                         }
                     }
-                    SDL_ReleaseGPUTransferBuffer(presenter->device, tbuf);
+                    finishTextureUpload(presenter, upload, map != nullptr);
                 }
             }
             return entry.texture;
@@ -1280,17 +1264,17 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
     SDL_GPUTexture *gpu_tex = SDL_CreateGPUTexture(presenter->device, &tex_info);
     if (!gpu_tex) return nullptr;
 
-    SDL_GPUTransferBufferCreateInfo tbuf_info{SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, upload_size, 0};
-    SDL_GPUTransferBuffer *tbuf = SDL_CreateGPUTransferBuffer(presenter->device, &tbuf_info);
-    if (!tbuf) {
+    TextureUpload upload;
+    if (!reserveTextureUpload(presenter, upload_size, upload)) {
         SDL_ReleaseGPUTexture(presenter->device, gpu_tex);
         return nullptr;
     }
 
-    void *map = SDL_MapGPUTransferBuffer(presenter->device, tbuf, false);
+    bool cycle = false;
+    void *map = mapTextureUpload(presenter, upload, cycle);
     if (map) {
-        std::memcpy(map, upload_bytes, upload_size);
-        SDL_UnmapGPUTransferBuffer(presenter->device, tbuf);
+        std::memcpy(static_cast<uint8_t *>(map) + upload.offset, upload_bytes, upload_size);
+        SDL_UnmapGPUTransferBuffer(presenter->device, upload.transfer);
 
         SDL_GPUCommandBuffer *cmdbuf = getCommandBuffer(presenter);
         SDL_GPUCopyPass *cpass = SDL_BeginGPUCopyPass(cmdbuf);
@@ -1299,7 +1283,7 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                 const uint32_t block_bytes = (desc.format_byte == RECOMP_D3D_TEXTURE_FORMAT_DXT1) ? 8u : 16u;
                 uint32_t cur_w = desc.width, cur_h = desc.height, cur_offset = 0u;
                 for (uint32_t lvl = 0; lvl < levels; ++lvl) {
-                    SDL_GPUTextureTransferInfo src_info{tbuf, cur_offset, 0, 0};
+                    SDL_GPUTextureTransferInfo src_info{upload.transfer, upload.offset + cur_offset, 0, 0};
                     SDL_GPUTextureRegion dst_reg{gpu_tex, lvl, 0, 0, 0, 0, cur_w, cur_h, 1};
                     SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
 
@@ -1309,14 +1293,14 @@ SDL_GPUTexture *prepareTexture(RecompD3dPresenter *presenter, const RecompD3dPre
                     cur_h = cur_h > 1u ? cur_h / 2u : 1u;
                 }
             } else {
-                SDL_GPUTextureTransferInfo src_info{tbuf, 0, desc.width, desc.height};
+                SDL_GPUTextureTransferInfo src_info{upload.transfer, upload.offset, desc.width, desc.height};
                 SDL_GPUTextureRegion dst_reg{gpu_tex, 0, 0, 0, 0, 0, desc.width, desc.height, 1};
                 SDL_UploadToGPUTexture(cpass, &src_info, &dst_reg, false);
             }
             SDL_EndGPUCopyPass(cpass);
         }
     }
-    SDL_ReleaseGPUTransferBuffer(presenter->device, tbuf);
+    finishTextureUpload(presenter, upload, map != nullptr);
 
     const uint32_t slot = presenter->next_texture_slot;
     TextureEntry &entry = presenter->textures[slot];
@@ -1482,6 +1466,14 @@ std::string buildMslShader(const RecompD3dVertexLayout &layout, uint32_t fvf,
             s += "                float denominator = dot(u.light_attenuation[i].xyz, float3(1.0, d, d * d));\n";
             s += "                atten = (d <= u.light_attenuation[i].w && denominator > 0.0) ? 1.0 / denominator : 0.0;\n";
             s += "                l = d > 0.0 ? l / d : float3(0.0);\n";
+            s += "                if (u.light_positions[i].w > 1.5) {\n";
+            s += "                    float rho = dot(l, u.directional_directions[i].xyz);\n";
+            s += "                    float cos_theta = u.directional_directions[i].w;\n";
+            s += "                    float cos_phi = u.directional_colors[i].w;\n";
+            s += "                    float t = saturate((rho - cos_phi) / max(cos_theta - cos_phi, 1e-6));\n";
+            s += "                    float spot = rho >= cos_theta ? 1.0 : (rho <= cos_phi ? 0.0 : (u.light_ambient[i].w > 0.0 ? pow(max(t, 1e-6), u.light_ambient[i].w) : 1.0));\n";
+            s += "                    atten *= spot;\n";
+            s += "                }\n";
             s += "            }\n";
             s += "            float ndotl = dot(n, l);\n";
             s += "            rgb += (u.directional_material.rgb * u.directional_colors[i].rgb * max(0.0, ndotl) + u.light_ambient[i].rgb) * atten;\n";
@@ -2021,6 +2013,14 @@ std::string buildGlslVertexShader(const RecompD3dVertexLayout &layout, uint32_t 
             s += "                float denominator = dot(u.light_attenuation[i].xyz, vec3(1.0, d, d * d));\n";
             s += "                atten = (d <= u.light_attenuation[i].w && denominator > 0.0) ? 1.0 / denominator : 0.0;\n";
             s += "                l = d > 0.0 ? l / d : vec3(0.0);\n";
+            s += "                if (u.light_positions[i].w > 1.5) {\n";
+            s += "                    float rho = dot(l, u.directional_directions[i].xyz);\n";
+            s += "                    float cos_theta = u.directional_directions[i].w;\n";
+            s += "                    float cos_phi = u.directional_colors[i].w;\n";
+            s += "                    float t = clamp((rho - cos_phi) / max(cos_theta - cos_phi, 1e-6), 0.0, 1.0);\n";
+            s += "                    float spot = rho >= cos_theta ? 1.0 : (rho <= cos_phi ? 0.0 : (u.light_ambient[i].w > 0.0 ? pow(max(t, 1e-6), u.light_ambient[i].w) : 1.0));\n";
+            s += "                    atten *= spot;\n";
+            s += "                }\n";
             s += "            }\n";
             s += "            float ndotl = dot(n, l);\n";
             s += "            rgb += (u.directional_material.rgb * u.directional_colors[i].rgb * max(0.0, ndotl) + u.light_ambient[i].rgb) * atten;\n";
@@ -2497,6 +2497,15 @@ void precompileBootShaders(RecompD3dPresenter *p)
         RecompD3dVertexLayout layout{};
         if (!recomp_d3d_fvf_layout(fvf, &layout)) continue;
         getOrCreateShaderPair(p, layout, fvf, 0u, nullptr);
+    }
+    // The guest vertex programs, exactly as their first draw builds them.
+    for (uint32_t i = 0u; i < p->config.program_count; ++i) {
+        if (p->precompile_stop.load()) return;
+        const RecompD3dBootProgram &program = p->config.programs[i];
+        if (program.count > RECOMP_D3D_PROGRAM_TOKENS) continue;
+        RecompD3dVertexLayout layout{};
+        if (!recomp_d3d_fvf_layout(program.fvf, &layout)) continue;
+        getOrCreateShaderPair(p, layout, program.fvf, program.count, program.tokens);
     }
 }
 
@@ -3212,6 +3221,15 @@ RecompD3dPresenterError submitShape(RecompD3dPresenter *p, const RecompD3dPresen
 }
 } // namespace
 
+/* Tests: wait for the boot precompile and report its draw shaders. Destroy
+   then has nothing to join. */
+unsigned d3d_backend_draw_shader_count(RecompD3dPresenter *p)
+{
+    if (p->precompile_thread.joinable()) p->precompile_thread.join();
+    std::lock_guard<std::mutex> lock(p->shader_mutex);
+    return static_cast<unsigned>(p->shader_cache.size());
+}
+
 // Saves the game's frame as shown (after gamma), without the overlay drawn on
 // the window, and submits the command buffer. The download waits for the GPU,
 // so only a requested screenshot pays for it.
@@ -3517,6 +3535,12 @@ RecompD3dPresenterError recomp_d3d_presenter_create(
     }
 
     p->config = *config;
+    // The caller's programs need not outlive this call; keep at most the limit.
+    p->program_count = config->programs
+        ? (std::min)(config->program_count, static_cast<uint32_t>(RECOMP_D3D_BOOT_PROGRAMS)) : 0u;
+    if (p->program_count != 0u) std::copy_n(config->programs, p->program_count, p->programs);
+    p->config.programs = p->programs;
+    p->config.program_count = p->program_count;
     p->scale = scale;
     p->widescreen = widescreen;
     p->aspect_w = aspect_w;
@@ -4415,6 +4439,7 @@ RecompD3dPresenterError recomp_d3d_presenter_destroy(
     if (p->draw_index_buffer) SDL_ReleaseGPUBuffer(p->device, p->draw_index_buffer);
     if (p->draw_vertex_transfer) SDL_ReleaseGPUTransferBuffer(p->device, p->draw_vertex_transfer);
     if (p->draw_index_transfer) SDL_ReleaseGPUTransferBuffer(p->device, p->draw_index_transfer);
+    if (p->texture_transfer) SDL_ReleaseGPUTransferBuffer(p->device, p->texture_transfer);
     p->draw_vertex_used = 0u;
     p->draw_index_used = 0u;
 

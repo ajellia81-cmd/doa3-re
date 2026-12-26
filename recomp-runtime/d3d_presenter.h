@@ -22,11 +22,31 @@ typedef enum RecompD3dPresenterDepthFormat {
     RECOMP_D3D_PRESENTER_DEPTH_FORMAT_D24S8,
 } RecompD3dPresenterDepthFormat;
 
+/* The device's vertex program limit (D3D8 3925 rejects a longer block). */
+#define RECOMP_D3D_PROGRAM_TOKENS 136u
+/* The guest programs one boot precompile builds. */
+#define RECOMP_D3D_BOOT_PROGRAMS 8u
+
+/* One guest vertex program a presenter can build before its first draw: the
+   D3D8 adapter copies it out of the executable at device creation. */
+typedef struct RecompD3dBootProgram {
+    /* The FVF the adapter derives from the program's declaration. */
+    uint32_t fvf;
+    /* NV2A instructions the block holds. */
+    uint32_t count;
+    uint32_t tokens[RECOMP_D3D_PROGRAM_TOKENS][4];
+} RecompD3dBootProgram;
+
 typedef struct RecompD3dPresenterConfig {
     uint32_t width;
     uint32_t height;
     RecompD3dPresenterColorFormat color_format;
     RecompD3dPresenterDepthFormat depth_format;
+    /* Vertex programs whose draw shaders the boot precompile builds. The
+       presenter copies them at creation; they stay out of the device state
+       that rollback saves every frame. */
+    const RecompD3dBootProgram *programs;
+    uint32_t program_count;
 } RecompD3dPresenterConfig;
 
 typedef enum RecompD3dPresenterCommandType {
@@ -81,14 +101,16 @@ typedef struct RecompD3dDirectionalLighting {
     float normal_transforms[4][16];
     float ambient_emissive[4];
     float material_diffuse[4];
+    /* Unit vector toward light (directional) or -spot direction (spot); w is cos(theta/2) for spot. */
     float directions[8][4];
+    /* Light diffuse rgb; w is cos(phi/2) for spot. */
     float colors[8][4];
     float world_transforms[4][16];
-    /* World position xyz; w is 1 for point lights, 0 for directional. */
+    /* World position xyz; w is 0 for directional, 1 for point, 2 for spot. */
     float positions[8][4];
     /* Constant, linear, quadratic attenuation, and range. */
     float attenuation[8][4];
-    /* Point-light ambient multiplied by material ambient, before attenuation. */
+    /* Light ambient multiplied by material ambient, before attenuation; w is spot falloff. */
     float ambient[8][4];
     /* Light specular times material specular. */
     float specular[8][4];

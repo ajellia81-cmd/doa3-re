@@ -142,5 +142,9 @@
  {
   "address": "0x000D18A0",
   "note": "game: costume list draw, 9 rows to a page (costume_pages_adapter.c)"
+ },
+ {
+  "address": "0x000CCC70",
+  "note": "game: costume row lock, open to mirror matches (costume_pages_adapter.c)"
  }
 ]

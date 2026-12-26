@@ -4,6 +4,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <string>
 #include <thread>
+#include <vector>
 
 #ifdef _WIN32
 static int setenv(const char *name, const char *value, int) { return _putenv_s(name, value); }
@@ -258,6 +260,97 @@ static bool testDraw()
     if (passed) {
         std::puts("PASS testDraw");
     }
+    return passed;
+}
+
+/* A stage change uploads more texels in one frame than the staging buffer
+   holds, so the buffer starts again before the frame's uploads run. Each
+   texture must still get its own texels. */
+static bool testTextureBurst()
+{
+    RecompD3dPresenter *presenter = nullptr;
+    if (!expect("create texture burst", recomp_d3d_presenter_create(&kTestConfig, &presenter))) {
+        return false;
+    }
+    // Five 4 MiB textures, a solid colour each (BGR below), drawn 16 pixels square in a row.
+    const uint32_t colors[] = {0xffff0000u, 0xff00ff00u, 0xff0000ffu, 0xffffff00u, 0xffff00ffu};
+    const unsigned char bgr[][3] = {{0, 0, 255}, {0, 255, 0}, {255, 0, 0}, {0, 255, 255}, {255, 0, 255}};
+    struct Vertex { float x, y, z, rhw; uint32_t diffuse; float u, v; };
+    uint16_t indices[] = {0, 1, 2, 3};
+    std::vector<uint32_t> texels(1024u * 1024u);
+    bool passed = true;
+    auto clear = clearCommand();
+    clear.data.clear.color = 0xff000000u;
+    passed &= expect("texture burst clear", recomp_d3d_presenter_submit(presenter, &clear));
+    for (unsigned i = 0u; i < 5u; ++i) {
+        // The backend reads the texels during the submit, so one buffer serves every texture.
+        std::fill(texels.begin(), texels.end(), colors[i]);
+        const float left = 20.0f + 32.0f * i;
+        const Vertex vertices[4] = {{left, 20.0f, 0.25f, 1.0f, 0xffffffffu, 0.0f, 0.0f},
+            {left + 16.0f, 20.0f, 0.25f, 1.0f, 0xffffffffu, 1.0f, 0.0f},
+            {left, 36.0f, 0.25f, 1.0f, 0xffffffffu, 0.0f, 1.0f},
+            {left + 16.0f, 36.0f, 0.25f, 1.0f, 0xffffffffu, 1.0f, 1.0f}};
+        RecompD3dPresenterCommand command{};
+        command.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW;
+        auto &draw = command.data.draw;
+        draw.primitive_type = RECOMP_D3D_PT_TRIANGLESTRIP;
+        draw.index_count = draw.vertex_count = 4u;
+        draw.triangle_count = 2u;
+        draw.vertex_stride = sizeof(Vertex);
+        draw.fvf = 0x144u;
+        draw.vertex_bytes = vertices;
+        draw.index_bytes = indices;
+        draw.blend.color_write_mask = 15u;
+        draw.has_texture = true;
+        draw.texture.format_byte = RECOMP_D3D_TEXTURE_FORMAT_A8R8G8B8;
+        draw.texture.bits_per_pixel = 32u;
+        draw.texture.width = draw.texture.height = 1024u;
+        draw.texture.mip_levels = 1u;
+        draw.texture.data = 0x400000u * (i + 1u);
+        draw.texture_bytes = texels.data();
+        draw.texture_byte_count = static_cast<uint32_t>(texels.size() * 4u);
+        passed &= expect("texture burst draw", recomp_d3d_presenter_submit(presenter, &command));
+    }
+
+    const std::string path = (std::filesystem::temp_directory_path() / ("recomp_burst_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))).string();
+    setenv("RECOMP_D3D_FRAME_DUMP", path.c_str(), 1);
+    unsetenv("RECOMP_D3D_FRAME_DUMP_AT");
+    unsetenv("RECOMP_D3D_FRAME_DUMP_COUNT");
+    unsetenv("RECOMP_D3D_FRAME_DUMP_INTERVAL_MS");
+    RecompD3dPresenterCommand present{};
+    present.type = RECOMP_D3D_PRESENTER_COMMAND_PRESENT;
+    present.data.present = {5u, 1u};
+    passed &= expect("texture burst present", recomp_d3d_presenter_submit(presenter, &present));
+    unsetenv("RECOMP_D3D_FRAME_DUMP");
+    passed &= expect("destroy texture burst", recomp_d3d_presenter_destroy(&presenter));
+
+    uint8_t header[54] = {};
+    FILE *file = std::fopen(path.c_str(), "rb");
+    bool read = file && std::fread(header, 1, sizeof header, file) == sizeof header;
+    if (read) {
+        int32_t width, height;
+        uint32_t offset;
+        std::memcpy(&offset, header + 10, 4);
+        std::memcpy(&width, header + 18, 4);
+        std::memcpy(&height, header + 22, 4);
+        const long row = static_cast<long>((width * 3 + 3) & ~3);
+        for (unsigned i = 0u; i < 5u; ++i) {
+            unsigned char pixel[3]{};
+            read = std::fseek(file, static_cast<long>(offset) +
+                row * (height - 1 - 28) + (28 + 32 * static_cast<long>(i)) * 3, SEEK_SET) == 0 &&
+                std::fread(pixel, 1, 3, file) == 3;
+            if (!read || std::memcmp(pixel, bgr[i], 3) != 0) {
+                std::fprintf(stderr, "FAIL texture burst %u BGR=%u,%u,%u\n", i, pixel[0], pixel[1], pixel[2]);
+                passed = false;
+            }
+        }
+    } else {
+        passed = false;
+    }
+    if (file) std::fclose(file);
+    std::remove(path.c_str());
+    if (passed) std::puts("PASS a frame's texture uploads beyond the staging buffer keep their texels");
     return passed;
 }
 
@@ -597,6 +690,71 @@ static bool testFog()
         }
     }
     if (passed) std::puts("PASS testFog");
+    return passed;
+}
+
+static bool testSpotlight()
+{
+    struct Vertex { float x, y, z, nx, ny, nz; };
+    const Vertex vertices[] = {
+        {-1, 1, 0.5f, 0, 0, 1}, {1, 1, 0.5f, 0, 0, 1},
+        {-1, -1, 0.5f, 0, 0, 1}, {1, -1, 0.5f, 0, 0, 1},
+    };
+    const uint16_t indices[] = {0, 1, 2, 3};
+    RecompD3dPresenterCommand command{};
+    command.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW;
+    auto &draw = command.data.draw;
+    draw.primitive_type = RECOMP_D3D_PT_TRIANGLESTRIP;
+    draw.index_count = draw.vertex_count = 4;
+    draw.triangle_count = 2;
+    draw.vertex_stride = sizeof(Vertex);
+    draw.fvf = 0x12u;
+    draw.has_transform = true;
+    draw.vertex_bytes = vertices;
+    draw.index_bytes = indices;
+    draw.blend.color_write_mask = 15;
+    auto &light = draw.directional;
+    light.enabled = true;
+    light.normalize = true;
+    light.count = 1;
+    for (unsigned i = 0; i < 4; ++i) {
+        draw.transform[i * 5] = 1;
+        light.world_transforms[0][i * 5] = 1;
+        light.normal_transforms[0][i * 5] = 1;
+    }
+    light.ambient_emissive[0] = 0.25f;
+    light.ambient[0][0] = 0.5f;
+    light.ambient[0][3] = 1;
+    light.directions[0][2] = 1;
+    light.positions[0][2] = 20.5f;
+    light.positions[0][3] = 2;
+    light.attenuation[0][0] = 1;
+    light.attenuation[0][3] = 100;
+
+    // Each corner has rho = 20 / sqrt(402), about 0.997509.
+    const struct { float inner, outer; int red; const char *label; } cases[] = {
+        {0.99f, 0.95f, 191, "spotlight inner cone"},
+        {0.999509f, 0.995509f, 128, "spotlight penumbra"},
+        {1.0f, 0.999f, 64, "spotlight outside cone keeps scene ambient"},
+    };
+    bool passed = true;
+    for (const auto &test : cases) {
+        RecompD3dPresenter *presenter = nullptr;
+        if (!expect(test.label, recomp_d3d_presenter_create(&kTestConfig, &presenter))) return false;
+        light.directions[0][3] = test.inner;
+        light.colors[0][3] = test.outer;
+        auto clear = clearCommand();
+        passed &= expect(test.label, recomp_d3d_presenter_submit(presenter, &clear));
+        passed &= expect(test.label, recomp_d3d_presenter_submit(presenter, &command));
+        uint8_t bgr[3] = {};
+        const bool read = presentCenterPixel(presenter, bgr);
+        passed &= expect(test.label, recomp_d3d_presenter_destroy(&presenter));
+        if (!read || bgr[0] > 2 || bgr[1] > 2 || std::abs(bgr[2] - test.red) > 2) {
+            std::fprintf(stderr, "FAIL %s read=%d bgr=%u,%u,%u\n", test.label, read, bgr[0], bgr[1], bgr[2]);
+            passed = false;
+        }
+    }
+    if (passed) std::puts("PASS testSpotlight");
     return passed;
 }
 
@@ -1016,6 +1174,93 @@ static bool testSampleActiveTargetDeclines()
     return passed;
 }
 
+// The boot precompile builds each guest vertex program's draw shader, so the
+// program's first draw finds it and compiles nothing; a program the config
+// lacks compiles once.
+unsigned d3d_backend_draw_shader_count(RecompD3dPresenter *presenter);
+
+static void writeBootProgram(RecompD3dBootProgram &program)
+{
+    // Three instructions writing output positions, as testDraw's program does.
+    program.fvf = 0x112u;
+    program.count = 3u;
+    const unsigned attributes[] = {0, 0, 9}, outputs[] = {0, 3, 9};
+    for (unsigned i = 0; i < 3; ++i) {
+        program.tokens[i][1] = (1u << 21) | (attributes[i] << 9) | 0x1bu;
+        program.tokens[i][2] = (i == 1 ? 3u : 2u) << 26;
+        program.tokens[i][3] = (15u << 12) | (1u << 11) | (outputs[i] << 3) | (i == 2 ? 1u : 0u);
+    }
+    program.tokens[1][1] |= 109u << 13;
+}
+
+static bool testBootProgramShaders()
+{
+    RecompD3dBootProgram programs[1] = {};
+    writeBootProgram(programs[0]);
+    RecompD3dPresenterConfig config = kTestConfig;
+    config.programs = programs;
+    config.program_count = 1;
+    RecompD3dPresenter *presenter = nullptr;
+    if (!expect("create boot program", recomp_d3d_presenter_create(&config, &presenter))) {
+        return false;
+    }
+    // The presenter keeps its own copy: the test may discard this one now.
+    const unsigned boot = d3d_backend_draw_shader_count(presenter);
+    std::memset(programs, 0, sizeof programs);
+    bool passed = boot != 0u;
+    if (!passed) std::fprintf(stderr, "FAIL boot program built no shaders\n");
+
+    struct Vertex3D {
+        float x, y, z;
+        float nx, ny, nz;
+        float u, v;
+    };
+    const Vertex3D mesh_verts[] = {
+        {-1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f},
+        { 1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 0.0f},
+        {-1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f},
+        { 1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f},
+    };
+    const uint16_t indices[] = {0, 1, 2, 3};
+    auto clear = clearCommand();
+    passed &= expect("boot program clear", recomp_d3d_presenter_submit(presenter, &clear));
+    RecompD3dPresenterCommand draw_cmd{};
+    draw_cmd.type = RECOMP_D3D_PRESENTER_COMMAND_DRAW;
+    auto &draw = draw_cmd.data.draw;
+    draw.primitive_type = RECOMP_D3D_PT_TRIANGLESTRIP;
+    draw.index_count = draw.vertex_count = 4;
+    draw.triangle_count = 2;
+    draw.vertex_stride = sizeof(Vertex3D);
+    draw.fvf = 0x112u;
+    draw.vertex_bytes = mesh_verts;
+    draw.index_bytes = indices;
+    draw.has_transform = true;
+    draw.blend.color_write_mask = 15;
+    draw.program_count = 3u;
+    RecompD3dBootProgram program = {};
+    writeBootProgram(program);
+    std::memcpy(draw.program, program.tokens, sizeof draw.program);
+    passed &= expect("boot program draw", recomp_d3d_presenter_submit(presenter, &draw_cmd));
+    const unsigned after = d3d_backend_draw_shader_count(presenter);
+    if (after != boot) std::fprintf(stderr, "FAIL boot program draw compiled %u shaders, had %u\n", after, boot);
+    passed &= after == boot;
+
+    // One constant register away, so the tokens hash differently.
+    draw.program[1][1] = (draw.program[1][1] & ~(0xffu << 13)) | (110u << 13);
+    passed &= expect("late program draw", recomp_d3d_presenter_submit(presenter, &draw_cmd));
+    const unsigned late = d3d_backend_draw_shader_count(presenter);
+    if (late != boot + 1u) std::fprintf(stderr, "FAIL late program compiled %u shaders, had %u\n", late, boot);
+    passed &= late == boot + 1u;
+
+    RecompD3dPresenterCommand present{};
+    present.type = RECOMP_D3D_PRESENTER_COMMAND_PRESENT;
+    present.data.present = {5u, 1u};
+    passed &= expect("boot program present", recomp_d3d_presenter_submit(presenter, &present));
+    passed &= expect("destroy boot program", recomp_d3d_presenter_destroy(&presenter));
+    if (passed) std::puts("PASS testBootProgramShaders");
+    return passed;
+}
+
 int main()
 {
     // Run tests headless so no windows pop up during CI / test runs
@@ -1033,11 +1278,11 @@ int main()
 #endif
     recomp_d3d_presenter_set_immediate_present(false);
 
-    if (!testCreateAndTicks() || !testDraw() || !testPolygonOffset() || !testReflectionTexgen() || !testWater() ||
-        !testWaterScene("0") || !testWaterScene("4") || !testFog() || !testMsaa() || !testClose() ||
+    if (!testCreateAndTicks() || !testDraw() || !testTextureBurst() || !testPolygonOffset() || !testReflectionTexgen() || !testWater() ||
+        !testWaterScene("0") || !testWaterScene("4") || !testFog() || !testSpotlight() || !testMsaa() || !testClose() ||
         !testReleaseTargets() || !testReplaceQueuedTexture() || !testGamma() || !testShapeChange("2") ||
         !testShapeChange("1") || !testPresentDownscale() ||
-        !testBudgetDeclinesDraw() || !testSampleActiveTargetDeclines()) {
+        !testBudgetDeclinesDraw() || !testSampleActiveTargetDeclines() || !testBootProgramShaders()) {
         std::fprintf(stderr, "SDL_GPU presenter tests failed!\n");
         return 1;
     }

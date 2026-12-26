@@ -10,7 +10,7 @@ jobs:
     concurrency:
       group: doa3-ipa-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 90
     steps:
       - id: input
@@ -79,8 +79,8 @@ jobs:
                              stderr=subprocess.STDOUT, check=True)
           upstream.use_windows_newlines(generated)
           manifest, ebp = upstream.program_manifest(generated)
-          # Japan 3.1 with costume paging overrides and the two controller menu branches patched above.
-          if (manifest, ebp) != ("e4abd07f9d7b49e9579dd5d55ae225eb8f2d830f4461b13c9a8ae9064a0d1178", version["ebp"]):
+          # Japan 3.1 with costume paging, mirror-match selection and the controller menu patch above.
+          if (manifest, ebp) != ("0d9b44a7ac3de5749004bc955ed9e6dbbc48e124821a8872c6abf714c0a7dc28", version["ebp"]):
               raise SystemExit("Generated program does not match the iOS controller patch manifest.")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"DOA3_GENERATED={generated}\nDOA3_MANIFEST={manifest}\nDOA3_EBP={ebp}\n")
