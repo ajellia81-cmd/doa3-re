@@ -10,7 +10,7 @@ jobs:
     concurrency:
       group: doa3-ipa-${{ github.ref }}
       cancel-in-progress: false
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 90
     steps:
       - id: input
