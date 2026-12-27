@@ -684,6 +684,7 @@ if(RECOMP_PROGRAM_DIR)
         doa3_collision_adapter.c
         costume_pages.c
         costume_pages_adapter.c
+        vs_cpu.c
         runtime.c
         stop_report.c
         runner.cpp
@@ -1212,6 +1213,10 @@ add_test(NAME recomp-runtime-doa3-collision COMMAND recomp_doa3_collision_test)
 
 add_executable(recomp_costume_pages_test costume_pages.c costume_pages_test.c)
 add_test(NAME recomp-runtime-costume-pages COMMAND recomp_costume_pages_test)
+
+add_executable(recomp_vs_cpu_jp_test vs_cpu.c vs_cpu_test.c)
+target_compile_definitions(recomp_vs_cpu_jp_test PRIVATE RECOMP_DOA3_JP_BINDINGS)
+add_test(NAME recomp-runtime-vs-cpu-jp COMMAND recomp_vs_cpu_jp_test)
 
 add_executable(recomp_math_test recomp_math.c recomp_math_test.c)
 add_test(NAME recomp-runtime-math COMMAND recomp_math_test)

@@ -79,8 +79,8 @@ jobs:
                              stderr=subprocess.STDOUT, check=True)
           upstream.use_windows_newlines(generated)
           manifest, ebp = upstream.program_manifest(generated)
-          # Japan 3.1 with costume paging, mirror-match selection and the controller menu patch above.
-          if (manifest, ebp) != ("0d9b44a7ac3de5749004bc955ed9e6dbbc48e124821a8872c6abf714c0a7dc28", version["ebp"]):
+          # Japan 3.1 with the iOS controller patch, costume overrides and VS CPU hooks.
+          if (manifest, ebp) != ("fe8106204cba48c42a2ae1dd419ada53ac2e4b1a3c13e8f992a16f7498ee106c", version["ebp"]):
               raise SystemExit("Generated program does not match the iOS controller patch manifest.")
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"DOA3_GENERATED={generated}\nDOA3_MANIFEST={manifest}\nDOA3_EBP={ebp}\n")

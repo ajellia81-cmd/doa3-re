@@ -40,7 +40,7 @@ WINDOWS_TOOLS = [
 VERSIONS = {
     "469cb086048020d04fbc45b05fd5c470b479f06013d77d736c0ea11df5de85df": dict(
         name="Japan 3.1", recipe="doa3-jp", forwards="program_forwards_jp.c", jp=True, eur=False, suffix="-jp",
-        program="d0883e26b10492aff445b53de7f73b4436f767a232ba72b7cf442a02b6f1d8d1", ebp=0),
+        program="7ce5564cca070c9534d19a200d4a0ba40b25f70d5bde388c0bf68d07c01b18a3", ebp=0),
     "e523dd15d0765899a43a1824c023e0219d129e9a8b41e8213e4e645755d2bfa3": dict(
         name="USA 3.0", recipe="doa3", forwards="program_forwards.c", jp=False, eur=False, suffix="",
         program="ac7749ae9b0a91665c613f18fa30ae71f683d4e2eecf7de8ac24cbaa054db8a3", ebp=0),

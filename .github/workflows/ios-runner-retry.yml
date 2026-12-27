@@ -1,0 +1,59 @@
+name: DOA3 iOS runner retry
+
+on:
+  push:
+    branches: [macos-on-ios]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: doa3-ios-retry-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  find-build:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      actions: read
+    outputs:
+      run-id: ${{ steps.find.outputs.run-id }}
+    steps:
+      - name: Find the iOS build from this push
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          for lookup in 1 2; do
+            matches=$(gh api --method GET \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/macos-on-ios.yml/runs" \
+              -f head_sha="$SOURCE_SHA" -f branch=macos-on-ios -f event=push \
+              --jq "[.workflow_runs[] | select(.head_repository.full_name == \"$GITHUB_REPOSITORY\") | .id]")
+            count=$(jq length <<< "$matches")
+            if [[ "$count" == 1 ]]; then
+              echo "run-id=$(jq -r '.[0]' <<< "$matches")" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [[ "$count" != 0 || "$lookup" == 2 ]]; then
+              echo "::error::Expected exactly one iOS build for this push, found $count."
+              exit 1
+            fi
+            sleep 300
+          done
+
+  watch:
+    needs: find-build
+    permissions:
+      actions: write
+      checks: read
+      contents: read
+    uses: ajellia81-cmd/runner-retry-policy/.github/workflows/retry.yml@6fdf1452ec1f40661111a933de710eb030dd0d2e
+    with:
+      run_id: ${{ needs.find-build.outputs.run-id }}
+      source_sha: ${{ github.sha }}
+      job_name: ios-ipa
+      intel_compatible: true

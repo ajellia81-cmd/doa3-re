@@ -13,6 +13,7 @@ extern "C" {
 #include "d3d_frame_adapter.h"
 #include "fiber_adapter.h"
 #include "free_camera_adapter.h"
+#include "vs_cpu.h"
 #include "input_host_win32.h"
 #include "perf_overlay.h"
 #include "save_transaction.h"
@@ -256,6 +257,10 @@ void bootGuest()
        and never online; off, input samples and task switches go unhooked. */
     recomp_free_camera_install(recomp_netplay_session_enabled() || recomp_synctest_enabled());
     recomp_menu_quit_install();
+#ifdef RECOMP_DOA3_JP_BINDINGS
+    recomp_vs_cpu_install(recomp_netplay_session_enabled() ||
+        recomp_synctest_enabled() || bootConfig.deterministic);
+#endif
 
     if (!recomp_dispatch(xbe.selectedEntryPoint)) {
         std::cerr << "recomp runner: entry point is not registered\n";
